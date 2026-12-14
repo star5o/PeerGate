@@ -3,7 +3,7 @@ services:
     build: .
     container_name: peergate-server
     restart: unless-stopped
-    # Strictly bind loopback only; expose via reverse proxy (1Panel/Nginx/Caddy) with WebSocket enabled
+    # Strictly bind loopback only; expose via reverse proxy (Nginx/Caddy/etc.) with WebSocket enabled
     ports:
       - "127.0.0.1:31080:31080"
     environment:

@@ -286,11 +286,11 @@ func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	return &PeerEndpoint{fallbackAddr: addr}, nil
 }
 
-// SetMode changes routing mode (auto | direct | bj | hk) immediately.
+// SetMode changes routing mode (auto | direct | relay | fallback) immediately.
 func (b *Bind) SetMode(mode string) {
-	switch mode {
-	case protocol.ModeAuto, protocol.ModeDirectOnly, protocol.ModeBeijing, protocol.ModeHongKong:
-	default:
+	if norm, ok := protocol.NormalizeMode(mode); ok {
+		mode = norm
+	} else {
 		mode = protocol.ModeAuto
 	}
 	b.mu.Lock()
@@ -417,10 +417,10 @@ func (b *Bind) SnapshotPeerStates() ([]protocol.PeerPathState, string, float64, 
 	states := make([]protocol.PeerPathState, 0, len(b.peers))
 	pathScore := map[string]int{
 		protocol.PathDirect:      5,
-		protocol.PathCampusRelay: 4,
-		protocol.PathBeijingUDP:  3,
-		protocol.PathBeijingWSS:  2,
-		protocol.PathHongKongWSS: 1,
+		protocol.PathLANRelay:    4,
+		protocol.PathRelayUDP:    3,
+		protocol.PathRelayWSS:    2,
+		protocol.PathFallbackWSS: 1,
 		protocol.PathNone:        0,
 	}
 	bestPath := protocol.PathNone
@@ -551,28 +551,28 @@ func (b *Bind) pickTransport(pub [32]byte, ps *peerState, mode string) (pathType
 	}
 
 	if mode == protocol.ModeDirectOnly {
-		// In strict direct-only mode, allow campus relay only if local, never VPS.
-		if rc, ws, pt, desc, r := b.findHealthyRelayLocked("campus"); rc != nil {
+		// In strict direct-only mode, allow LAN relay only, never public relays.
+		if rc, ws, pt, desc, r := b.findHealthyRelayLocked("lan"); rc != nil {
 			return pt, nil, rc, ws, desc, r
 		}
 		return protocol.PathNone, nil, nil, false, "", 0
 	}
 
 	// Mode-specific relay pinning
-	if mode == protocol.ModeBeijing {
-		if rc, ws, pt, desc, r := b.findHealthyRelayLocked("bj"); rc != nil {
+	if mode == protocol.ModeRelay {
+		if rc, ws, pt, desc, r := b.findHealthyRelayLocked("edge"); rc != nil {
 			return pt, nil, rc, ws, desc, r
 		}
 	}
-	if mode == protocol.ModeHongKong {
-		if rc, ws, pt, desc, r := b.findHealthyRelayLocked("hk"); rc != nil {
+	if mode == protocol.ModeFallback {
+		if rc, ws, pt, desc, r := b.findHealthyRelayLocked("fallback"); rc != nil {
 			return pt, nil, rc, ws, desc, r
 		}
 	}
 
-	// Auto tier order: P1 campus -> P2/P3 bj (UDP then WSS) -> P4 hk (WSS) -> any healthy
-	for _, region := range []string{"campus", "bj", "hk", ""} {
-		if rc, ws, pt, desc, r := b.findHealthyRelayLocked(region); rc != nil {
+	// Auto tier order: P1 lan -> P2/P3 edge (UDP then WSS) -> P4 fallback (WSS) -> any healthy
+	for _, tier := range []string{"lan", "edge", "fallback", ""} {
+		if rc, ws, pt, desc, r := b.findHealthyRelayLocked(tier); rc != nil {
 			return pt, nil, rc, ws, desc, r
 		}
 	}
@@ -585,7 +585,8 @@ func (b *Bind) findHealthyRelayLocked(region string) (*relayClient, bool, string
 		if !ok {
 			continue
 		}
-		if region != "" && rc.info.Region != region {
+		tier := protocol.NormalizeRegion(rc.info.Region)
+		if region != "" && tier != region {
 			continue
 		}
 		rc.mu.RLock()
@@ -595,20 +596,20 @@ func (b *Bind) findHealthyRelayLocked(region string) (*relayClient, bool, string
 		rc.mu.RUnlock()
 
 		if udpOK {
-			pt := protocol.PathBeijingUDP
-			if rc.info.Region == "campus" {
-				pt = protocol.PathCampusRelay
-			} else if rc.info.Region == "hk" {
-				pt = protocol.PathHongKongWSS
+			pt := protocol.PathRelayUDP
+			if tier == "lan" {
+				pt = protocol.PathLANRelay
+			} else if tier == "fallback" {
+				pt = protocol.PathFallbackWSS
 			}
 			return rc, false, pt, rc.info.UDPAddr, uRTT
 		}
 		if wsOK {
-			pt := protocol.PathBeijingWSS
-			if rc.info.Region == "campus" {
-				pt = protocol.PathCampusRelay
-			} else if rc.info.Region == "hk" {
-				pt = protocol.PathHongKongWSS
+			pt := protocol.PathRelayWSS
+			if tier == "lan" {
+				pt = protocol.PathLANRelay
+			} else if tier == "fallback" {
+				pt = protocol.PathFallbackWSS
 			}
 			return rc, true, pt, rc.info.WSSURL, wRTT
 		}
@@ -1105,13 +1106,14 @@ func (rc *relayClient) deliverIncoming(frame []byte, viaWS bool) {
 	copy(wgPayload, frame[protocol.RelayDataHeader:])
 
 	rc.bind.rxTotal.Add(uint64(len(wgPayload)))
-	pt := protocol.PathBeijingUDP
-	if rc.info.Region == "campus" {
-		pt = protocol.PathCampusRelay
-	} else if rc.info.Region == "hk" {
-		pt = protocol.PathHongKongWSS
+	tier := protocol.NormalizeRegion(rc.info.Region)
+	pt := protocol.PathRelayUDP
+	if tier == "lan" {
+		pt = protocol.PathLANRelay
+	} else if tier == "fallback" {
+		pt = protocol.PathFallbackWSS
 	} else if viaWS {
-		pt = protocol.PathBeijingWSS
+		pt = protocol.PathRelayWSS
 	}
 
 	rc.bind.mu.Lock()

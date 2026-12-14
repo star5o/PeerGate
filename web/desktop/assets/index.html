@@ -64,8 +64,8 @@
           <div class="seg-ctrl" id="modeSeg" title="选路模式">
             <button data-mode="auto" class="on">自动</button>
             <button data-mode="direct">仅直连</button>
-            <button data-mode="bj">北京</button>
-            <button data-mode="hk">香港</button>
+            <button data-mode="relay">主中继</button>
+            <button data-mode="fallback">备用</button>
           </div>
           <button class="btn" id="probeBtn" title="立即探测局域网直连">探测直连</button>
           <button class="btn primary" id="toggleBtn">连接</button>
@@ -124,7 +124,7 @@
             <div class="card-head">
               <div>
                 <div class="card-title">本机实时连接与拦截审计</div>
-                <div class="card-sub">基于进程内有状态 ACL，无需修改宿主机防火墙，记录同步至香港控制面</div>
+                <div class="card-sub">基于进程内有状态 ACL，无需修改宿主机防火墙，记录实时同步至控制面</div>
               </div>
             </div>
             <div class="table-wrap">
@@ -141,7 +141,7 @@
             <div class="card-head">
               <div>
                 <div class="card-title">四级自动选路策略</div>
-                <div class="card-sub">自动模式严格遵守：P0 校园/局域网直连 → P1 校园中转 → P2 北京 UDP → P3 北京 WSS → P4 香港 WSS</div>
+                <div class="card-sub">自动模式严格遵守：P0 局域网直连 → P1 内网中继 → P2 边缘 UDP → P3 边缘 WSS → P4 控制面备用 WSS</div>
               </div>
             </div>
             <div class="table-wrap">
@@ -168,7 +168,7 @@
             <form class="form-grid" id="joinForm">
               <div class="field"><label>控制面地址</label><input id="joinServer" placeholder="https://pg.example.com" required /></div>
               <div class="field"><label>邀请码（如 PG-XXXX-XXXX）</label><input id="joinCode" placeholder="PG-XXXX-XXXX" required /></div>
-              <div class="field"><label>本机名称（选填，默认主机名）</label><input id="joinName" placeholder="例如：macbook / shidi-win" /></div>
+              <div class="field"><label>本机名称（选填，默认主机名）</label><input id="joinName" placeholder="例如：macbook / dev-win" /></div>
               <div class="field"><label>期望 IP（选填，留空自动分配）</label><input id="joinIP" placeholder="留空自动在自定义 CIDR 内分配" /></div>
               <div><button class="btn primary" type="submit">加入并自动连接</button></div>
             </form>

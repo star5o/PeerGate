@@ -24,7 +24,7 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: web/console/ui/package-lock.json
-      - name: Build WorkBuddy Web Console
+      - name: Build Web Console
         working-directory: web/console/ui
         run: npm ci && npm run build
       - uses: actions/upload-artifact@v4
@@ -92,7 +92,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev libayatana-appindicator3-dev pkg-config
-      - name: Build Magpie-style Wails Desktop App
+      - name: Build Wails Desktop App
         working-directory: desktop
         shell: bash
         run: |
@@ -176,8 +176,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: core-binaries
+          path: release-files
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
           path: release-files
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: release-files
       - name: Generate SHA256SUMS
         working-directory: release-files
         run: sha256sum * > SHA256SUMS.txt

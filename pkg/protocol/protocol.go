@@ -37,28 +37,56 @@ const (
 
 // Default ports strictly within 30000-32767.
 const (
-	DefaultServerPort      = 31080
-	DefaultLocalAPIPort    = 31090
-	DefaultDirectUDPPort   = 31820
-	DefaultCampusRelayPort = 31821
-	DefaultRelayUDPPort    = 31820
-	DefaultRelayWSSPort    = 31443
+	DefaultServerPort    = 31080
+	DefaultLocalAPIPort  = 31090
+	DefaultDirectUDPPort = 31820
+	DefaultLANRelayPort  = 31821
+	DefaultRelayUDPPort  = 31820
+	DefaultRelayWSSPort  = 31443
 )
 
 // Path modes & labels.
 const (
 	ModeAuto       = "auto"
 	ModeDirectOnly = "direct"
-	ModeBeijing    = "bj"
-	ModeHongKong   = "hk"
+	ModeRelay      = "relay"
+	ModeFallback   = "fallback"
 
 	PathDirect      = "direct"
-	PathCampusRelay = "campus-relay"
-	PathBeijingUDP  = "bj-udp"
-	PathBeijingWSS  = "bj-wss"
-	PathHongKongWSS = "hk-wss"
+	PathLANRelay    = "lan-relay"
+	PathRelayUDP    = "relay-udp"
+	PathRelayWSS    = "relay-wss"
+	PathFallbackWSS = "fallback-wss"
 	PathNone        = "offline"
 )
+
+// NormalizeMode maps canonical routing modes (and legacy short aliases) to canonical values.
+func NormalizeMode(mode string) (string, bool) {
+	switch mode {
+	case ModeAuto:
+		return ModeAuto, true
+	case ModeDirectOnly:
+		return ModeDirectOnly, true
+	case ModeRelay, "bj":
+		return ModeRelay, true
+	case ModeFallback, "hk":
+		return ModeFallback, true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeRegion maps relay tier names to canonical values: lan | edge | fallback.
+func NormalizeRegion(region string) string {
+	switch region {
+	case "lan", "campus":
+		return "lan"
+	case "fallback", "hk":
+		return "fallback"
+	default:
+		return "edge"
+	}
+}
 
 // KeyPair stores a WireGuard Curve25519 key pair in standard base64 form.
 type KeyPair struct {
@@ -330,7 +358,7 @@ type PeerPathState struct {
 	PeerNodeID    string  `json:"peer_node_id"`
 	PeerPubKey    string  `json:"peer_pub_key"`
 	PeerIP        string  `json:"peer_ip"`
-	PathType      string  `json:"path_type"` // direct | campus-relay | bj-udp | bj-wss | hk-wss | offline
+	PathType      string  `json:"path_type"` // direct | lan-relay | relay-udp | relay-wss | fallback-wss | offline
 	Endpoint      string  `json:"endpoint"`
 	RTTMs         float64 `json:"rtt_ms"`
 	TxBytes       uint64  `json:"tx_bytes"`

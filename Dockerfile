@@ -1,4 +1,4 @@
-# Stage 1: Build WorkBuddy-style React + Tailwind Web Console
+# Stage 1: Build React + Tailwind Web Console
 FROM node:22-alpine AS web
 WORKDIR /src/web/console/ui
 COPY web/console/ui/package*.json ./
@@ -6,7 +6,7 @@ RUN npm ci
 COPY web/console/ui/ ./
 RUN npm run build
 
-# Stage 2: Build pure-Go peergate-server (Control Plane + HK built-in WSS Relay)
+# Stage 2: Build pure-Go peergate-server (Control Plane + Built-in Fallback WSS Relay)
 FROM golang:1.26-alpine AS builder
 WORKDIR /src
 COPY go.mod go.sum ./

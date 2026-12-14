@@ -318,9 +318,9 @@ func (s *Store) seed(defaultCIDR, publicBaseURL string) error {
 		_, _ = s.db.Exec(`INSERT INTO groups(id, name, description, created_at) VALUES(?,?,?,?)`,
 			"grp-admins", "admins", "管理员组（拥有全网访问权限）", now)
 		_, _ = s.db.Exec(`INSERT INTO groups(id, name, description, created_at) VALUES(?,?,?,?)`,
-			"grp-servers", "servers", "实验室/机房服务器节点（GPU 服务器、工作站等）", now)
+			"grp-servers", "servers", "服务器与计算节点（GPU 服务器、工作站等）", now)
 		_, _ = s.db.Exec(`INSERT INTO groups(id, name, description, created_at) VALUES(?,?,?,?)`,
-			"grp-visitors", "visitors", "外部访客与师弟组（按规则受限访问）", now)
+			"grp-visitors", "visitors", "协作者与受限访客组（按 ACL 规则访问）", now)
 		_, _ = s.db.Exec(`INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES('usr-admin','grp-admins')`)
 	}
 
@@ -347,7 +347,7 @@ func (s *Store) seed(defaultCIDR, publicBaseURL string) error {
 			"acl-admin-all", "net-default", "管理员全放行", 10, now)
 	}
 
-	// Ensure HK built-in WSS relay entry exists.
+	// Ensure control-plane built-in fallback WSS relay entry exists.
 	var relayCount int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM relays`).Scan(&relayCount)
 	if relayCount == 0 {
@@ -361,7 +361,7 @@ func (s *Store) seed(defaultCIDR, publicBaseURL string) error {
 			}
 		}
 		_, _ = s.db.Exec(`INSERT INTO relays(id, name, region, priority, udp_addr, wss_url, cert_sha256, enabled, created_at) VALUES(?,?,?,?,?,?,?,1,?)`,
-			"relay-hk-builtin", "香港控制面内置中继 (WSS)", "hk", 90, "", wssURL, "", now)
+			"relay-builtin-wss", "控制面内置备用中继 (WSS)", "fallback", 90, "", wssURL, "", now)
 	}
 	return nil
 }
@@ -792,14 +792,12 @@ func (s *Store) UpsertRelay(r protocol.RelayInfo) (*protocol.RelayInfo, error) {
 	if r.ID == "" {
 		r.ID = "relay-" + shortID()
 	}
-	if r.Region == "" {
-		r.Region = "bj"
-	}
+	r.Region = protocol.NormalizeRegion(r.Region)
 	if r.Priority <= 0 {
 		switch r.Region {
-		case "campus":
+		case "lan":
 			r.Priority = 10
-		case "bj":
+		case "edge":
 			r.Priority = 50
 		default:
 			r.Priority = 90

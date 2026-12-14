@@ -36,11 +36,15 @@ import { QRCodeModal } from './components/QRCodeModal';
 
 function PathBadge({ path }: { path: string }) {
   const map: Record<string, { label: string; cls: string }> = {
-    direct: { label: '校园直连', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 border-emerald-500/20' },
-    'campus-relay': { label: '校园中转', cls: 'bg-teal-500/12 text-teal-700 dark:text-teal-400 border-teal-500/20' },
-    'bj-udp': { label: '北京 UDP', cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-400 border-indigo-500/20' },
-    'bj-wss': { label: '北京 WSS', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-400 border-amber-500/20' },
-    'hk-wss': { label: '香港 WSS', cls: 'bg-purple-500/12 text-purple-700 dark:text-purple-400 border-purple-500/20' },
+    direct: { label: '局域网直连', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 border-emerald-500/20' },
+    'lan-relay': { label: '内网中继', cls: 'bg-teal-500/12 text-teal-700 dark:text-teal-400 border-teal-500/20' },
+    'relay-udp': { label: '边缘 UDP', cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-400 border-indigo-500/20' },
+    'relay-wss': { label: '边缘 WSS', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-400 border-amber-500/20' },
+    'fallback-wss': { label: '备用 WSS', cls: 'bg-purple-500/12 text-purple-700 dark:text-purple-400 border-purple-500/20' },
+    'campus-relay': { label: '内网中继', cls: 'bg-teal-500/12 text-teal-700 dark:text-teal-400 border-teal-500/20' },
+    'bj-udp': { label: '边缘 UDP', cls: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-400 border-indigo-500/20' },
+    'bj-wss': { label: '边缘 WSS', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-400 border-amber-500/20' },
+    'hk-wss': { label: '备用 WSS', cls: 'bg-purple-500/12 text-purple-700 dark:text-purple-400 border-purple-500/20' },
   };
   const info = map[path] || { label: path || '离线', cls: 'bg-muted text-muted-foreground border-border' };
   return (
@@ -94,7 +98,7 @@ export default function App() {
   });
   const [newGroup, setNewGroup] = useState({ name: '', description: '' });
   const [newInvite, setNewInvite] = useState({ group_id: 'grp-visitors', role: 'visitor', name_prefix: '', max_uses: 1, node_ttl_hours: 0, note: '' });
-  const [newRelay, setNewRelay] = useState({ name: '北京中转', region: 'bj' as 'campus' | 'bj' | 'hk', priority: 50, udp_addr: '', wss_url: '', cert_sha256: '', enabled: true });
+  const [newRelay, setNewRelay] = useState({ name: '边缘中继-01', region: 'edge' as 'lan' | 'edge' | 'fallback', priority: 50, udp_addr: '', wss_url: '', cert_sha256: '', enabled: true });
   const [newPwd, setNewPwd] = useState('');
   const [retDays, setRetDays] = useState(30);
 
@@ -234,7 +238,7 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-base font-semibold">PeerGate Console</h1>
-              <p className="text-xs text-muted-foreground">零信任私有组网控制面 · 香港节点</p>
+              <p className="text-xs text-muted-foreground">零信任私有组网控制面</p>
             </div>
           </div>
           <label className="block text-xs font-medium text-muted-foreground mb-1.5">管理员密码</label>
@@ -369,8 +373,8 @@ export default function App() {
 
               <div className="rounded-xl border border-border bg-card p-5 space-y-4">
                 <div>
-                  <h2 className="text-sm font-semibold">路径分布 & 香港内置中继</h2>
-                  <p className="text-xs text-muted-foreground mt-0.5">校内流量默认直连，绝不绕公网 VPS</p>
+                  <h2 className="text-sm font-semibold">路径分布 & 内置备用中继</h2>
+                  <p className="text-xs text-muted-foreground mt-0.5">同局域网流量默认直连，公网仅按优先级回退中继</p>
                 </div>
                 <div className="space-y-2">
                   {Object.entries(overview?.path_dist || {}).map(([k, v]: any) => (
@@ -518,11 +522,11 @@ export default function App() {
             >
               <div className="mb-3">
                 <h2 className="text-sm font-semibold">新增访问控制规则（ACL）</h2>
-                <p className="text-xs text-muted-foreground">例：允许「visitors」分组访问目标设备「a100」的 22,8888 端口；其余未放行流量默认拒绝</p>
+                <p className="text-xs text-muted-foreground">例：允许「visitors」分组访问目标设备「gpu-01」的 22,8888 端口；其余未放行流量默认拒绝</p>
               </div>
               <div className="grid gap-3 md:grid-cols-6">
                 <input
-                  required placeholder="规则名（如：师弟访 a100）" value={newACL.name}
+                  required placeholder="规则名（如：访客访问 gpu-01 SSH）" value={newACL.name}
                   onChange={(e) => setNewACL({ ...newACL, name: e.target.value })}
                   className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs md:col-span-2"
                 />
@@ -626,7 +630,7 @@ export default function App() {
           <div className="grid gap-4 lg:grid-cols-2">
             <div className="rounded-xl border border-border bg-card p-5 space-y-4">
               <div>
-                <h2 className="text-sm font-semibold">一键生成入网邀请码（师弟 / 访客 / 新设备）</h2>
+                <h2 className="text-sm font-semibold">一键生成入网邀请码（协作者 / 访客 / 新设备）</h2>
                 <p className="text-xs text-muted-foreground">生成后直接发邀请码或展示二维码给 Android / 桌面端扫码入网</p>
               </div>
               <form
@@ -649,11 +653,11 @@ export default function App() {
                   {groups.map((g) => <option key={g.id} value={g.id}>分组: {g.name}</option>)}
                 </select>
                 <select value={newInvite.role} onChange={(e) => setNewInvite({ ...newInvite, role: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs">
-                  <option value="visitor">角色: visitor（访客/师弟）</option>
+                  <option value="visitor">角色: visitor（访客/协作者）</option>
                   <option value="server">角色: server（目标服务器）</option>
                   <option value="admin">角色: admin（管理员设备）</option>
                 </select>
-                <input placeholder="设备前缀（如 a100-）" value={newInvite.name_prefix} onChange={(e) => setNewInvite({ ...newInvite, name_prefix: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
+                <input placeholder="设备前缀（如 dev-）" value={newInvite.name_prefix} onChange={(e) => setNewInvite({ ...newInvite, name_prefix: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
                 <input type="number" min={1} placeholder="可用次数" value={newInvite.max_uses} onChange={(e) => setNewInvite({ ...newInvite, max_uses: Number(e.target.value) || 1 })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
                 <input type="number" min={0} placeholder="设备有效小时 (0=永久)" value={newInvite.node_ttl_hours} onChange={(e) => setNewInvite({ ...newInvite, node_ttl_hours: Number(e.target.value) || 0 })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
                 <button type="submit" className="rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground">生成邀请码 + 二维码</button>
@@ -689,7 +693,7 @@ export default function App() {
                   }}
                   className="flex gap-2"
                 >
-                  <input required placeholder="新分组名（如 a100-students）" value={newGroup.name} onChange={(e) => setNewGroup({ ...newGroup, name: e.target.value })} className="flex-1 rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
+                  <input required placeholder="新分组名（如 gpu-users）" value={newGroup.name} onChange={(e) => setNewGroup({ ...newGroup, name: e.target.value })} className="flex-1 rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
                   <input placeholder="备注" value={newGroup.description} onChange={(e) => setNewGroup({ ...newGroup, description: e.target.value })} className="flex-1 rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
                   <button type="submit" className="rounded-lg bg-primary px-3 py-1.5 text-xs text-primary-foreground">新增</button>
                 </form>
@@ -730,7 +734,7 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-sm font-semibold">实时连接与历史审计（谁连了谁）</h2>
-                <p className="text-xs text-muted-foreground">展示每条 L3/L4 连接的源设备、目标端口、实际路径（直连/北京/香港）、命中 ACL 规则与流量</p>
+                <p className="text-xs text-muted-foreground">展示每条 L3/L4 连接的源设备、目标端口、实际路径（直连 / 边缘中继 / 备用中继）、命中 ACL 规则与流量</p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <div className="inline-flex rounded-lg border border-border bg-muted p-0.5 text-xs">
@@ -796,8 +800,8 @@ export default function App() {
             <div className="rounded-xl border border-border bg-card p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <div>
-                  <h2 className="text-sm font-semibold">中继共享密钥（部署北京 / 校园无状态中转节点用）</h2>
-                  <p className="text-xs text-muted-foreground">北京中转节点无需数据库，也不需要域名备案（端口 31443 TLS 证书指纹固定）</p>
+                  <h2 className="text-sm font-semibold">中继共享密钥（部署独立无状态中继节点用）</h2>
+                  <p className="text-xs text-muted-foreground">边缘中继节点无需数据库，也不依赖公网域名（端口 31443 采用自签 TLS 证书 SHA-256 指纹固定）</p>
                 </div>
                 <div className="flex items-center gap-2">
                   <code className="rounded-md border border-border bg-muted px-2.5 py-1 font-mono text-xs">
@@ -819,10 +823,10 @@ export default function App() {
                 className="grid gap-2.5 md:grid-cols-6 pt-2 border-t border-border"
               >
                 <input required placeholder="中继名称" value={newRelay.name} onChange={(e) => setNewRelay({ ...newRelay, name: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
-                <select value={newRelay.region} onChange={(e) => setNewRelay({ ...newRelay, region: e.target.value as any, priority: e.target.value === 'campus' ? 10 : e.target.value === 'bj' ? 50 : 90 })} className="rounded-lg border border-input bg-background px-2 py-1.5 text-xs">
-                  <option value="campus">campus (校园内网 P10)</option>
-                  <option value="bj">bj (北京主力 P50)</option>
-                  <option value="hk">hk (香港备用 P90)</option>
+                <select value={newRelay.region} onChange={(e) => setNewRelay({ ...newRelay, region: e.target.value as any, priority: e.target.value === 'lan' ? 10 : e.target.value === 'edge' ? 50 : 90 })} className="rounded-lg border border-input bg-background px-2 py-1.5 text-xs">
+                  <option value="lan">lan (内网中继 P10)</option>
+                  <option value="edge">edge (边缘主力中继 P50)</option>
+                  <option value="fallback">fallback (控制面/备用中继 P90)</option>
                 </select>
                 <input placeholder="UDP 地址 (ip:31820)" value={newRelay.udp_addr} onChange={(e) => setNewRelay({ ...newRelay, udp_addr: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs font-mono" />
                 <input placeholder="WSS URL (wss://ip:31443/ws/relay)" value={newRelay.wss_url} onChange={(e) => setNewRelay({ ...newRelay, wss_url: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs font-mono" />
@@ -889,7 +893,7 @@ export default function App() {
                 className="space-y-3"
               >
                 <div className="grid grid-cols-2 gap-2.5">
-                  <input required placeholder="网络名称（如 实验室测试网）" value={newNet.name} onChange={(e) => setNewNet({ ...newNet, name: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
+                  <input required placeholder="网络名称（如 研发测试网）" value={newNet.name} onChange={(e) => setNewNet({ ...newNet, name: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
                   <input required placeholder="自定义 CIDR，如 10.8.0.0/24" value={newNet.cidr} onChange={(e) => setNewNet({ ...newNet, cidr: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs font-mono" />
                 </div>
                 {cidrCheck && (

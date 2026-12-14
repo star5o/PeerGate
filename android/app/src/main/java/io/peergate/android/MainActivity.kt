@@ -217,7 +217,7 @@ fun PeerGateScreen() {
 
                         // Mode selector chips
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("auto" to "自动", "direct" to "仅直连", "bj" to "北京", "hk" to "香港").forEach { (m, label) ->
+                            listOf("auto" to "自动", "direct" to "仅直连", "relay" to "主中继", "fallback" to "备用").forEach { (m, label) ->
                                 FilterChip(
                                     selected = status.mode == m,
                                     onClick = {
@@ -415,11 +415,11 @@ private fun readStatus(ctx: Context): StatusUI {
 }
 
 private fun pathLabel(p: String): String = when (p) {
-    "direct" -> "校园直连"
-    "campus-relay" -> "校园中转"
-    "bj-udp" -> "北京 UDP"
-    "bj-wss" -> "北京 WSS"
-    "hk-wss" -> "香港 WSS"
+    "direct" -> "局域网直连"
+    "lan-relay", "campus-relay" -> "内网中继"
+    "relay-udp", "bj-udp" -> "边缘 UDP"
+    "relay-wss", "bj-wss" -> "边缘 WSS"
+    "fallback-wss", "hk-wss" -> "备用 WSS"
     else -> "待机"
 }
 

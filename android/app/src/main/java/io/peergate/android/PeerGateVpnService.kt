@@ -95,7 +95,7 @@ class PeerGateVpnService : VpnService() {
             val client = Mobile.newClient(stateFile, SocketProtector { fd -> protect(fd.toInt()) })
             sharedClient = client
 
-            // Pull latest custom CIDR + overlay IP from Hong Kong control plane (or offline cache).
+            // Pull latest custom CIDR + overlay IP from control plane (or offline cache).
             val cfgJson = client.prepareConfigJSON()
             val cfg = JSONObject(cfgJson)
             val overlayIP = cfg.getString("overlay_ip")
@@ -157,7 +157,7 @@ class PeerGateVpnService : VpnService() {
         val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                // Trigger immediate direct LAN/campus probe when switching Wi-Fi <-> 5G!
+                // Trigger immediate direct LAN probe when switching Wi-Fi <-> 5G!
                 executor.execute { sharedClient?.triggerProbe() }
             }
         }

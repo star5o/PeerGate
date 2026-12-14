@@ -19,7 +19,7 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: web/console/ui/package-lock.json
-      - name: Build WorkBuddy Web Console
+      - name: Build Web Console
         working-directory: web/console/ui
         run: npm ci && npm run build
       - name: Go vet & unit + E2E integration tests

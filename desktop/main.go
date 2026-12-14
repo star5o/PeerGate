@@ -106,7 +106,7 @@ func main() {
 		},
 	})
 
-	// System Tray / Menu Bar (Magpie-style quick controls)
+	// System Tray / Menu Bar quick controls
 	tray := app.SystemTray.New()
 	tray.SetLabel("PG")
 	menu := app.NewMenu()
@@ -122,17 +122,17 @@ func main() {
 		go stopAction()
 	})
 	menu.AddSeparator()
-	menu.Add("模式: 自动（校园直连优先）").OnClick(func(_ *application.Context) {
+	menu.Add("模式: 自动（直连优先）").OnClick(func(_ *application.Context) {
 		go modeAction(protocol.ModeAuto)
 	})
-	menu.Add("模式: 仅校园直连").OnClick(func(_ *application.Context) {
+	menu.Add("模式: 仅局域网直连").OnClick(func(_ *application.Context) {
 		go modeAction(protocol.ModeDirectOnly)
 	})
-	menu.Add("模式: 北京中转").OnClick(func(_ *application.Context) {
-		go modeAction(protocol.ModeBeijing)
+	menu.Add("模式: 边缘主中继").OnClick(func(_ *application.Context) {
+		go modeAction(protocol.ModeRelay)
 	})
-	menu.Add("模式: 香港中转").OnClick(func(_ *application.Context) {
-		go modeAction(protocol.ModeHongKong)
+	menu.Add("模式: 内置备用中继").OnClick(func(_ *application.Context) {
+		go modeAction(protocol.ModeFallback)
 	})
 	menu.AddSeparator()
 	quitLabel := "退出 PeerGate"

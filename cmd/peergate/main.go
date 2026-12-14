@@ -76,9 +76,9 @@ Usage:
   peergate status [--json]         Show local node IP, CIDR, active path, and peer summary
   peergate peers                   List permitted peers, overlay IPs, ports, path & RTT
   peergate flows                   Show live & blocked L3/L4 connections on this node
-  peergate mode <auto|direct|bj|hk> Switch path mode immediately
-  peergate probe                   Trigger immediate direct LAN/campus probe
-  peergate ui                      Open Magpie-style local web UI in browser
+  peergate mode <auto|direct|relay|fallback> Switch path mode immediately
+  peergate probe                   Trigger immediate direct LAN probe
+  peergate ui                      Open local web UI in browser
   peergate version                 Print version`)
 }
 
@@ -136,12 +136,12 @@ func cmdJoin(args []string) {
 
 func cmdDaemon(args []string) {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
-	listen := fs.String("listen", envOr("PEERGATE_LOCAL_LISTEN", "127.0.0.1:31090"), "Local control API & Magpie UI listen address")
+	listen := fs.String("listen", envOr("PEERGATE_LOCAL_LISTEN", "127.0.0.1:31090"), "Local control API & Web UI listen address")
 	statePath := fs.String("state", engine.DefaultStatePath(), "State file path")
 	iface := fs.String("iface", "pg0", "TUN interface name (Linux/Windows; macOS uses utun)")
-	port := fs.Uint("port", protocol.DefaultDirectUDPPort, "Direct LAN/campus UDP listen port")
+	port := fs.Uint("port", protocol.DefaultDirectUDPPort, "Direct LAN UDP listen port")
 	autoStart := fs.Bool("up", true, "Automatically bring up tunnel if already joined")
-	openUI := fs.Bool("open", false, "Open Magpie-style local UI in browser")
+	openUI := fs.Bool("open", false, "Open local UI in browser")
 	_ = fs.Parse(args)
 
 	eng := engine.New(engine.Options{
@@ -167,7 +167,7 @@ func cmdDaemon(args []string) {
 	}
 
 	go func() {
-		log.Printf("PeerGate daemon & Magpie UI listening on http://%s", *listen)
+		log.Printf("PeerGate daemon & local UI listening on http://%s", *listen)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("local API error: %v", err)
 		}
@@ -299,7 +299,7 @@ func cmdMode(args []string) {
 	_ = fs.Parse(args)
 
 	if fs.NArg() < 1 {
-		log.Fatal("usage: peergate mode <auto|direct|bj|hk>")
+		log.Fatal("usage: peergate mode <auto|direct|relay|fallback>")
 	}
 	m := fs.Arg(0)
 	if daemonAlive(*apiAddr) {

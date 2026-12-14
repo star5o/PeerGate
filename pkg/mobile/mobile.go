@@ -83,7 +83,7 @@ func (c *Client) Stop() {
 	c.eng.Stop()
 }
 
-// SetMode switches path mode ("auto", "direct", "bj", "hk").
+// SetMode switches path mode ("auto", "direct", "relay", "fallback").
 func (c *Client) SetMode(mode string) error {
 	return c.eng.SetMode(mode)
 }

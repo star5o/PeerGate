@@ -460,13 +460,13 @@ func (e *Engine) Stop() {
 	}
 }
 
-// SetMode changes path selection mode (auto | direct | bj | hk) and persists it.
+// SetMode changes path selection mode (auto | direct | relay | fallback) and persists it.
 func (e *Engine) SetMode(mode string) error {
-	switch mode {
-	case protocol.ModeAuto, protocol.ModeDirectOnly, protocol.ModeBeijing, protocol.ModeHongKong:
-	default:
-		return fmt.Errorf("invalid mode %q (expected auto|direct|bj|hk)", mode)
+	norm, ok := protocol.NormalizeMode(mode)
+	if !ok {
+		return fmt.Errorf("invalid mode %q (expected auto|direct|relay|fallback)", mode)
 	}
+	mode = norm
 	e.mu.Lock()
 	e.state.Mode = mode
 	_ = e.saveStateLocked()

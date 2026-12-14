@@ -108,7 +108,7 @@ export interface ACLRule {
 export interface RelayItem {
   id: string;
   name: string;
-  region: 'campus' | 'bj' | 'hk';
+  region: 'lan' | 'edge' | 'fallback' | 'campus' | 'bj' | 'hk';
   priority: number;
   udp_addr: string;
   wss_url: string;

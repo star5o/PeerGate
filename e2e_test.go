@@ -357,21 +357,21 @@ func TestFullPeerGateEndToEnd(t *testing.T) {
 	waitUntil(t, 5*time.Second, "wss node synced with control plane", func() bool {
 		return wssEng.Status().ControlOnline && len(wssEng.Status().Peers) == 1
 	})
-	sendAndExpectDelivery(t, wssTUN, a100TUN, wssCfg.OverlayIP, "172.27.0.13", 42001, 22, "BJ_WSS_PINNED_OK")
-	if p := wssEng.Status().PrimaryPath; p != protocol.PathBeijingWSS {
-		t.Fatalf("expected UDP-blocked node to use %s, got %s", protocol.PathBeijingWSS, p)
+	sendAndExpectDelivery(t, wssTUN, a100TUN, wssCfg.OverlayIP, "172.27.0.13", 42001, 22, "EDGE_WSS_PINNED_OK")
+	if p := wssEng.Status().PrimaryPath; p != protocol.PathRelayWSS {
+		t.Fatalf("expected UDP-blocked node to use %s, got %s", protocol.PathRelayWSS, p)
 	}
 
-	// 10. Test Hong Kong Built-in WSS Relay fallback via manual mode pin ("hk")!
-	if err := wssEng.SetMode(protocol.ModeHongKong); err != nil {
-		t.Fatalf("set hk mode: %v", err)
+	// 10. Test Built-in Fallback WSS Relay via manual mode pin ("fallback")!
+	if err := wssEng.SetMode(protocol.ModeFallback); err != nil {
+		t.Fatalf("set fallback mode: %v", err)
 	}
-	sendAndExpectDelivery(t, wssTUN, a100TUN, wssCfg.OverlayIP, "172.27.0.13", 42002, 22, "HK_WSS_FALLBACK_OK")
-	if p := wssEng.Status().PrimaryPath; p != protocol.PathHongKongWSS {
-		t.Fatalf("expected hk mode node to use %s, got %s", protocol.PathHongKongWSS, p)
+	sendAndExpectDelivery(t, wssTUN, a100TUN, wssCfg.OverlayIP, "172.27.0.13", 42002, 22, "FALLBACK_WSS_OK")
+	if p := wssEng.Status().PrimaryPath; p != protocol.PathFallbackWSS {
+		t.Fatalf("expected fallback mode node to use %s, got %s", protocol.PathFallbackWSS, p)
 	}
 
-	// 11. Test Live ACL Hot-Revocation (<1s): disable rule on HK server -> active flow killed!
+	// 11. Test Live ACL Hot-Revocation (<1s): disable rule on control plane -> active flow killed!
 	aclRule.Enabled = false
 	if _, err := st.UpdateACLRule(*aclRule); err != nil {
 		t.Fatalf("disable ACL rule: %v", err)
@@ -426,18 +426,18 @@ func TestFullPeerGateEndToEnd(t *testing.T) {
 	newA100IP := a100Eng.Status().OverlayIP
 	newShidiIP := shidiEng.Status().OverlayIP
 
-	// Shut down Hong Kong control plane!
+	// Shut down control plane!
 	ctrlSrv.CloseAll()
 	httpTS.Close()
 	waitUntil(t, 4*time.Second, "nodes observe control plane offline", func() bool {
 		return !shidiEng.Status().ControlOnline
 	})
-	// Data plane via Beijing relay / direct MUST KEEP WORKING!
-	if err := shidiEng.SetMode(protocol.ModeBeijing); err != nil {
-		t.Fatalf("set bj mode: %v", err)
+	// Data plane via edge relay / direct MUST KEEP WORKING!
+	if err := shidiEng.SetMode(protocol.ModeRelay); err != nil {
+		t.Fatalf("set relay mode: %v", err)
 	}
 	sendAndExpectDelivery(t, shidiTUN, a100TUN, newShidiIP, newA100IP, 43001, 22, "OFFLINE_RESILIENCE_OK")
-	fmt.Println("E2E passed: custom CIDR + migration + direct/BJ-UDP/BJ-WSS(pinned)/HK-WSS + ACL hot-revoke + flow audit + offline resilience!")
+	fmt.Println("E2E passed: custom CIDR + migration + direct/relay-UDP/relay-WSS(pinned)/fallback-WSS + ACL hot-revoke + flow audit + offline resilience!")
 }
 
 // Keep unused import check clean if needed.

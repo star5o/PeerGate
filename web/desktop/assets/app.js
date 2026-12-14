@@ -46,11 +46,15 @@
 
   function pathBadge(pt) {
     switch (pt) {
-      case 'direct': return '<span class="pill green">校园直连</span>';
-      case 'campus-relay': return '<span class="pill green">校园中转</span>';
-      case 'bj-udp': return '<span class="pill accent">北京 UDP</span>';
-      case 'bj-wss': return '<span class="pill amber">北京 WSS</span>';
-      case 'hk-wss': return '<span class="pill amber">香港 WSS</span>';
+      case 'direct': return '<span class="pill green">局域网直连</span>';
+      case 'lan-relay':
+      case 'campus-relay': return '<span class="pill green">内网中继</span>';
+      case 'relay-udp':
+      case 'bj-udp': return '<span class="pill accent">边缘 UDP</span>';
+      case 'relay-wss':
+      case 'bj-wss': return '<span class="pill amber">边缘 WSS</span>';
+      case 'fallback-wss':
+      case 'hk-wss': return '<span class="pill amber">备用 WSS</span>';
       default: return '<span class="pill">待机</span>';
     }
   }
@@ -167,7 +171,7 @@
   });
 
   $('probeBtn').addEventListener('click', async () => {
-    try { await api('/api/probe', 'POST'); showToast('已触发校园/局域网直连探测'); }
+    try { await api('/api/probe', 'POST'); showToast('已触发局域网直连探测'); }
     catch (err) { showToast(err.message); }
   });
 

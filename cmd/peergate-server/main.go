@@ -17,7 +17,7 @@ import (
 )
 
 func main() {
-	listen := flag.String("listen", envOr("PEERGATE_LISTEN", "127.0.0.1:31080"), "HTTP listen address (keep 127.0.0.1 behind 1Panel)")
+	listen := flag.String("listen", envOr("PEERGATE_LISTEN", "127.0.0.1:31080"), "HTTP listen address (bind 127.0.0.1 behind a reverse proxy)")
 	dataDir := flag.String("data", envOr("PEERGATE_DATA", "./data"), "SQLite data directory")
 	publicURL := flag.String("public-url", envOr("PEERGATE_PUBLIC_URL", "https://pg.example.com"), "Public HTTPS base URL of control plane")
 	defaultCIDR := flag.String("cidr", envOr("PEERGATE_DEFAULT_CIDR", "10.8.0.0/24"), "Default overlay private CIDR on first boot")

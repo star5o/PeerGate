@@ -53,7 +53,7 @@ func TestStatefulACLAndHotRevocation(t *testing.T) {
 
 	// 2. Unauthorized port 8080 -> blocked & audited
 	syn8080 := makeIPv4TCP("10.8.0.21", "10.8.0.13", 50002, 8080, tcpFlagSYN)
-	if ok, _ := eng.CheckInbound(syn8080, protocol.PathBeijingUDP); ok {
+	if ok, _ := eng.CheckInbound(syn8080, protocol.PathRelayUDP); ok {
 		t.Fatal("expected port 8080 blocked")
 	}
 
