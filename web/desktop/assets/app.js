@@ -345,6 +345,16 @@
   $('updateModal')?.addEventListener('click', (e) => {
     if (e.target === $('updateModal')) $('updateModal').style.display = 'none';
   });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('updateModal')?.style.display === 'flex') {
+      $('updateModal').style.display = 'none';
+    }
+  });
+  document.addEventListener('contextmenu', (e) => {
+    if (!e.target.closest('input, textarea, [contenteditable="true"]')) {
+      e.preventDefault();
+    }
+  });
   $('updOpenBtn')?.addEventListener('click', async () => {
     if (!lastUpdateInfo?.release_url) return;
     try { await api('/api/open-url', 'POST', { url: lastUpdateInfo.release_url }); }

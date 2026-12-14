@@ -92,6 +92,13 @@ html, body {
   color: var(--fg);
   font: 13.5px/1.45 var(--font);
   -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+input, textarea, code, pre, .hero-ip, .mono, td, .upd-notes {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .shell {

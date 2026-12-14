@@ -31,7 +31,7 @@ import (
 )
 
 // Version is the PeerGate release version (may be overridden at build time via -ldflags -X).
-var Version = "0.2.6"
+var Version = "0.2.7"
 
 const (
 	DefaultMTU = 1280

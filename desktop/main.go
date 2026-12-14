@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/star5o/peergate/pkg/engine"
@@ -21,6 +22,7 @@ import (
 	"github.com/star5o/peergate/pkg/protocol"
 	desktopassets "github.com/star5o/peergate/web/desktop"
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 //go:embed tray_icon.png
@@ -125,6 +127,12 @@ func main() {
 		}
 	}
 
+	var (
+		isQuitting atomic.Bool
+		win        *application.WebviewWindow
+		showWindow func()
+	)
+
 	app := application.New(application.Options{
 		Name:        "PeerGate",
 		Description: "Zero-Trust Private Overlay Network",
@@ -134,27 +142,94 @@ func main() {
 		Mac: application.MacOptions{
 			ApplicationShouldTerminateAfterLastWindowClosed: false,
 		},
+		Windows: application.WindowsOptions{
+			DisableQuitOnLastWindowClosed: true,
+		},
+		ShouldQuit: func() bool {
+			isQuitting.Store(true)
+			return true
+		},
+		OnShutdown: func() {
+			if eng != nil {
+				eng.Stop()
+			}
+		},
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID: "io.peergate.desktop",
+			OnSecondInstanceLaunch: func(_ application.SecondInstanceData) {
+				if showWindow != nil {
+					showWindow()
+				}
+			},
+		},
 	})
 	quitDesktop = func() {
+		isQuitting.Store(true)
 		if eng != nil {
 			eng.Stop()
 		}
 		app.Quit()
 	}
 
-	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title:            "PeerGate",
-		Width:            980,
-		Height:           660,
-		MinWidth:         760,
-		MinHeight:        520,
-		BackgroundColour: application.NewRGB(244, 244, 246),
+	// Register standard macOS application menu so Cmd+C/V/X/A/Z, Cmd+W, Cmd+M, and Cmd+Q work natively.
+	if runtime.GOOS == "darwin" {
+		appMenu := application.NewMenu()
+		appMenu.AddRole(application.AppMenu)
+		appMenu.AddRole(application.EditMenu)
+		appMenu.AddRole(application.WindowMenu)
+		app.Menu.SetApplicationMenu(appMenu)
+	}
+
+	win = app.Window.NewWithOptions(application.WebviewWindowOptions{
+		Title:                      "PeerGate",
+		Width:                      980,
+		Height:                     660,
+		MinWidth:                   760,
+		MinHeight:                  520,
+		InitialPosition:            application.WindowCentered,
+		DefaultContextMenuDisabled: true,
+		UseApplicationMenu:         false,
 		Mac: application.MacWindow{
 			TitleBar: application.MacTitleBarHiddenInset,
 		},
+		Windows: application.WindowsWindow{
+			Theme:       application.SystemDefault,
+			DisableMenu: true,
+		},
 	})
 
-	// System Tray / Menu Bar quick controls
+	showWindow = func() {
+		application.InvokeAsync(func() {
+			if win == nil {
+				return
+			}
+			if win.IsMinimised() {
+				win.UnMinimise()
+			}
+			win.Show()
+			win.Focus()
+		})
+	}
+
+	// Standard desktop tray-app lifecycle: clicking Close (X / Cmd+W) hides to tray/menu bar
+	// instead of terminating the app. Only explicit Quit (tray menu or Cmd+Q) exits.
+	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		if isQuitting.Load() {
+			return
+		}
+		e.Cancel()
+		win.Hide()
+	})
+	if runtime.GOOS == "darwin" {
+		app.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(_ *application.ApplicationEvent) {
+			showWindow()
+		})
+		app.Event.OnApplicationEvent(events.Mac.ApplicationWillTerminate, func(_ *application.ApplicationEvent) {
+			isQuitting.Store(true)
+		})
+	}
+
+	// System Tray / Menu Bar quick controls with live state sync
 	tray := app.SystemTray.New()
 	if runtime.GOOS == "darwin" {
 		tray.SetTemplateIcon(trayIconPNG)
@@ -163,42 +238,138 @@ func main() {
 	}
 	tray.SetTooltip("PeerGate")
 	menu := app.NewMenu()
+	statusItem := menu.Add("○ 正在读取状态…")
+	statusItem.SetEnabled(false)
+	menu.AddSeparator()
 	menu.Add("打开 PeerGate").OnClick(func(_ *application.Context) {
-		win.Show()
-		win.Focus()
+		showWindow()
 	})
 	menu.AddSeparator()
-	menu.Add("连接隧道").OnClick(func(_ *application.Context) {
-		go startAction()
-	})
-	menu.Add("断开隧道").OnClick(func(_ *application.Context) {
-		go stopAction()
+	var tunnelRunning atomic.Bool
+	toggleTunnelItem := menu.Add("连接隧道")
+	toggleTunnelItem.OnClick(func(_ *application.Context) {
+		if tunnelRunning.Load() {
+			go stopAction()
+		} else {
+			go startAction()
+		}
 	})
 	menu.AddSeparator()
-	menu.Add("模式: 自动（直连优先）").OnClick(func(_ *application.Context) {
+	modeAutoItem := menu.AddRadio("模式: 自动（直连优先）", true)
+	modeAutoItem.OnClick(func(_ *application.Context) {
 		go modeAction(protocol.ModeAuto)
 	})
-	menu.Add("模式: 仅直连").OnClick(func(_ *application.Context) {
+	modeDirectItem := menu.AddRadio("模式: 仅直连", false)
+	modeDirectItem.OnClick(func(_ *application.Context) {
 		go modeAction(protocol.ModeDirectOnly)
 	})
-	menu.Add("模式: 中继转发").OnClick(func(_ *application.Context) {
+	modeRelayItem := menu.AddRadio("模式: 中继转发", false)
+	modeRelayItem.OnClick(func(_ *application.Context) {
 		go modeAction(protocol.ModeRelay)
 	})
 	menu.AddSeparator()
-	quitLabel := "退出 PeerGate"
-	if !embeddedMode {
-		quitLabel = "退出桌面界面（保持后台隧道）"
+	if embeddedMode {
+		menu.Add("退出 PeerGate").OnClick(func(_ *application.Context) {
+			quitDesktop()
+		})
+	} else {
+		menu.Add("退出托盘界面（保持后台连接）").OnClick(func(_ *application.Context) {
+			quitDesktop()
+		})
+		menu.Add("断开隧道并退出").OnClick(func(_ *application.Context) {
+			go func() {
+				stopAction()
+				time.Sleep(350 * time.Millisecond)
+				quitDesktop()
+			}()
+		})
 	}
-	menu.Add(quitLabel).OnClick(func(_ *application.Context) {
-		if eng != nil {
-			eng.Stop()
-		}
-		app.Quit()
-	})
 	tray.SetMenu(menu)
-	tray.OnClick(func() {
-		win.Show()
-		win.Focus()
+	if runtime.GOOS != "darwin" {
+		tray.OnClick(showWindow)
+		tray.OnDoubleClick(showWindow)
+	}
+
+	// Background status sync for tray tooltip, status header, and active routing mode checkmark.
+	// Starts once the native UI loop is ready to avoid any pre-Run main-thread race.
+	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(_ *application.ApplicationEvent) {
+		go func() {
+			var lastSig string
+			syncOnce := func() {
+				var (
+					snap engine.StatusSnapshot
+					ok   bool
+				)
+				if embeddedMode && eng != nil {
+					snap = eng.Status()
+					ok = true
+				} else {
+					snap, ok = getDaemonStatus(daemonURL)
+				}
+				running := ok && snap.Running
+				tunnelRunning.Store(running)
+
+				var statusLabel, tooltip string
+				switch {
+				case running && snap.OverlayIP != "":
+					statusLabel = "● 已连接 · " + snap.OverlayIP
+					tooltip = "PeerGate · 已连接 (" + snap.OverlayIP + ")"
+				case running:
+					statusLabel = "● 已连接"
+					tooltip = "PeerGate · 已连接"
+				case !ok && !embeddedMode:
+					statusLabel = "○ 后台服务未启动"
+					tooltip = "PeerGate · 后台服务未启动"
+				case snap.OverlayIP != "":
+					statusLabel = "○ 已断开 · " + snap.OverlayIP
+					tooltip = "PeerGate · 已断开 (" + snap.OverlayIP + ")"
+				default:
+					statusLabel = "○ 未连接"
+					tooltip = "PeerGate · 未连接"
+				}
+
+				toggleLabel := "连接隧道"
+				if running {
+					toggleLabel = "断开隧道"
+				}
+				mode := snap.Mode
+				if mode == "" {
+					mode = protocol.ModeAuto
+				}
+				if mode == protocol.ModeFallback {
+					mode = protocol.ModeRelay
+				}
+
+				sig := statusLabel + "|" + toggleLabel + "|" + mode
+				if sig == lastSig {
+					return
+				}
+				lastSig = sig
+
+				application.InvokeAsync(func() {
+					if isQuitting.Load() {
+						return
+					}
+					statusItem.SetLabel(statusLabel)
+					toggleTunnelItem.SetLabel(toggleLabel)
+					modeAutoItem.SetChecked(mode == protocol.ModeAuto)
+					modeDirectItem.SetChecked(mode == protocol.ModeDirectOnly)
+					modeRelayItem.SetChecked(mode == protocol.ModeRelay)
+					tray.SetTooltip(tooltip)
+					menu.Update()
+				})
+			}
+
+			syncOnce()
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			for range ticker.C {
+				if isQuitting.Load() {
+					return
+				}
+				syncOnce()
+			}
+		}()
 	})
 
 	if err := app.Run(); err != nil {

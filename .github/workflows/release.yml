@@ -51,7 +51,7 @@ jobs:
           RAW_TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           APP_VER="${RAW_TAG#v}"
           if [[ ! "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            APP_VER="0.2.6"
+            APP_VER="0.2.7"
           fi
           VER_LD="-X github.com/star5o/peergate/pkg/engine.Version=${APP_VER} -X github.com/star5o/peergate/pkg/protocol.Version=${APP_VER}"
           # Server & Relay (Linux amd64/arm64)
@@ -108,7 +108,7 @@ jobs:
           RAW_TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           APP_VER="${RAW_TAG#v}"
           if [[ ! "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            APP_VER="0.2.6"
+            APP_VER="0.2.7"
           fi
           VER_LD="-X github.com/star5o/peergate/pkg/engine.Version=${APP_VER} -X github.com/star5o/peergate/pkg/protocol.Version=${APP_VER}"
           if [[ "${{ matrix.target }}" == windows-* ]]; then
@@ -189,7 +189,7 @@ jobs:
           RAW_TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           APP_VER="${RAW_TAG#v}"
           if [[ ! "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            APP_VER="0.2.6"
+            APP_VER="0.2.7"
           fi
           IFS='.' read -r MAJ MIN PAT <<< "${APP_VER%%-*}"
           VER_CODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
