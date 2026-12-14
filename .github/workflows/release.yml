@@ -92,24 +92,41 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev libayatana-appindicator3-dev pkg-config
-      - name: Build Wails Desktop App
+      - name: Build Wails Desktop App & Native Installers
         working-directory: desktop
         shell: bash
         run: |
           mkdir -p ../dist-desktop
           go mod tidy
+          RAW_TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          APP_VER="${RAW_TAG#v}"
+          if [[ ! "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            APP_VER="0.2.1"
+          fi
           if [[ "${{ matrix.target }}" == windows-* ]]; then
-            go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../dist-desktop/peergate-desktop.exe .
+            mkdir -p ../dist-desktop/win-stage
+            go build -trimpath -tags production -ldflags="-s -w -H=windowsgui" -o ../dist-desktop/win-stage/peergate-desktop.exe .
+            (cd .. && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist-desktop/win-stage/peergate.exe ./cmd/peergate)
             curl -fsSL https://www.wintun.net/builds/wintun-0.14.1.zip -o ../wintun.zip
             powershell.exe -NoProfile -Command "Expand-Archive -Path '..\wintun.zip' -DestinationPath '..\wintun-ext' -Force"
-            cp ../wintun-ext/wintun/bin/amd64/wintun.dll ../dist-desktop/wintun.dll
-            powershell.exe -NoProfile -Command "Compress-Archive -Path '..\dist-desktop\peergate-desktop.exe','..\dist-desktop\wintun.dll' -DestinationPath '..\dist-desktop\peergate-desktop-windows-amd64.zip' -Force"
-            rm -f ../dist-desktop/peergate-desktop.exe ../dist-desktop/wintun.dll ../wintun.zip
-            rm -rf ../wintun-ext
+            cp ../wintun-ext/wintun/bin/amd64/wintun.dll ../dist-desktop/win-stage/wintun.dll
+            # Portable zip (desktop + cli + wintun)
+            powershell.exe -NoProfile -Command "Compress-Archive -Path '..\dist-desktop\win-stage\peergate-desktop.exe','..\dist-desktop\win-stage\peergate.exe','..\dist-desktop\win-stage\wintun.dll' -DestinationPath '..\dist-desktop\peergate-desktop-windows-amd64.zip' -Force"
+            # One-click Inno Setup installer (PeerGate-Setup-x64.exe)
+            ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+            if [[ ! -x "$ISCC" ]]; then
+              choco install innosetup -y --no-progress
+            fi
+            MSYS_NO_PATHCONV=1 "$ISCC" "/DAppVersion=${APP_VER}" '..\packaging\windows\peergate.iss'
+            rm -rf ../dist-desktop/win-stage ../wintun.zip ../wintun-ext
           elif [[ "${{ matrix.target }}" == darwin-* ]]; then
-            go build -trimpath -ldflags="-s -w" -o ../dist-desktop/peergate-desktop-darwin-arm64 .
+            go build -trimpath -tags production -ldflags="-s -w" -o ../dist-desktop/peergate-desktop-darwin-arm64 .
+            (cd .. && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist-desktop/peergate-cli-tmp ./cmd/peergate)
+            chmod +x ../packaging/macos/build-dmg.sh
+            ../packaging/macos/build-dmg.sh ../dist-desktop/peergate-desktop-darwin-arm64 ../dist-desktop/peergate-cli-tmp "${APP_VER}" arm64 ../dist-desktop/PeerGate-darwin-arm64.dmg
+            rm -f ../dist-desktop/peergate-cli-tmp ../dist-desktop/peergate-desktop-darwin-arm64
           else
-            go build -trimpath -ldflags="-s -w" -o ../dist-desktop/peergate-desktop-linux-amd64 .
+            go build -trimpath -tags production -ldflags="-s -w" -o ../dist-desktop/peergate-desktop-linux-amd64 .
           fi
       - uses: actions/upload-artifact@v4
         with:
