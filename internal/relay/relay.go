@@ -48,12 +48,14 @@ type wsClient struct {
 }
 
 type peerBinding struct {
-	pubKey   [32]byte
-	nodeID   string
-	udpAddr  *net.UDPAddr
-	udpSeen  time.Time
-	wsClient *wsClient
-	wsSeen   time.Time
+	pubKey       [32]byte
+	nodeID       string
+	udpAddr      *net.UDPAddr
+	udpSeen      time.Time
+	udpConfirmed bool // true ONLY after 2-way UDP is proven (client sent keepalive/data after receiving AuthOK)
+	preferWS     bool // true when peer actively sends data over WSS (prevents asymmetric UDP blackhole)
+	wsClient     *wsClient
+	wsSeen       time.Time
 }
 
 // Hub is a stateless L4 WireGuard packet relay supporting both UDP and WebSocket (WSS)
@@ -102,7 +104,7 @@ func (h *Hub) Stats() Stats {
 	now := time.Now()
 	var active, udpCnt, wsCnt int
 	for _, b := range h.peers {
-		hasUDP := b.udpAddr != nil && now.Sub(b.udpSeen) < 2*time.Minute
+		hasUDP := b.udpAddr != nil && b.udpConfirmed && now.Sub(b.udpSeen) < 2*time.Minute
 		hasWS := b.wsClient != nil && !b.wsClient.closed.Load()
 		if hasUDP {
 			udpCnt++
@@ -208,6 +210,9 @@ func (h *Hub) handleUDPAuth(conn *net.UDPConn, addr *net.UDPAddr, payload []byte
 	}
 	b.nodeID = ticket.NodeID
 	addrCopy := *addr
+	if b.udpAddr == nil || b.udpAddr.String() != addrCopy.String() {
+		b.udpConfirmed = false
+	}
 	b.udpAddr = &addrCopy
 	b.udpSeen = time.Now()
 	h.udpToPub[addr.String()] = pub
@@ -224,15 +229,24 @@ func (h *Hub) touchUDP(addr *net.UDPAddr) {
 	if pub, ok := h.udpToPub[addr.String()]; ok {
 		if b, exists := h.peers[pub]; exists {
 			b.udpSeen = time.Now()
+			b.udpConfirmed = true
+			b.preferWS = false
 		}
 	}
 	h.mu.Unlock()
 }
 
 func (h *Hub) handleUDPData(addr *net.UDPAddr, frame []byte) {
-	h.mu.RLock()
+	h.mu.Lock()
 	srcPub, ok := h.udpToPub[addr.String()]
-	h.mu.RUnlock()
+	if ok {
+		if b, exists := h.peers[srcPub]; exists {
+			b.udpSeen = time.Now()
+			b.udpConfirmed = true
+			b.preferWS = false
+		}
+	}
+	h.mu.Unlock()
 	if !ok {
 		h.droppedPackets.Add(1)
 		return
@@ -330,6 +344,12 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 				h.droppedPackets.Add(1)
 				continue
 			}
+			h.mu.Lock()
+			if b, exists := h.peers[pub]; exists {
+				b.wsSeen = time.Now()
+				b.preferWS = true
+			}
+			h.mu.Unlock()
 			var dstPub [32]byte
 			copy(dstPub[:], frame[4:36])
 			h.forwardFrame(pub, dstPub, frame[36:])
@@ -361,11 +381,13 @@ func (h *Hub) forwardFrame(srcPub, dstPub [32]byte, wgPayload []byte) {
 	var dstWS *wsClient
 	if ok {
 		udpConn = h.udpConn
-		// Prefer fresh UDP if available, else WSS (transparent UDP <-> WSS bridging!).
-		if dst.udpAddr != nil && time.Since(dst.udpSeen) < 90*time.Second && udpConn != nil {
+		wsAlive := dst.wsClient != nil && !dst.wsClient.closed.Load()
+		udpAlive := dst.udpAddr != nil && dst.udpConfirmed && time.Since(dst.udpSeen) < 35*time.Second && udpConn != nil
+		// Prefer confirmed bidirectional UDP unless peer actively sent data over WSS (avoids asymmetric UDP blackhole).
+		if udpAlive && (!dst.preferWS || !wsAlive) {
 			cp := *dst.udpAddr
 			dstUDP = &cp
-		} else if dst.wsClient != nil && !dst.wsClient.closed.Load() {
+		} else if wsAlive {
 			dstWS = dst.wsClient
 		}
 	}

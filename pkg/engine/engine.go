@@ -1117,7 +1117,7 @@ func discoverDirectEndpoints(port uint16, overlayCIDR string) []string {
 		lname := strings.ToLower(ifc.Name)
 		if strings.HasPrefix(lname, "utun") || strings.HasPrefix(lname, "pg") ||
 			strings.HasPrefix(lname, "wg") || strings.HasPrefix(lname, "docker") ||
-			strings.HasPrefix(lname, "br-") || strings.HasPrefix(lname, "veth") ||
+			isDockerBridge(lname) || strings.HasPrefix(lname, "veth") ||
 			strings.HasPrefix(lname, "virbr") || strings.HasPrefix(lname, "tailscale") {
 			continue
 		}
@@ -1153,4 +1153,19 @@ func discoverDirectEndpoints(port uint16, overlayCIDR string) []string {
 		}
 	}
 	return eps
+}
+
+// isDockerBridge matches Docker-created bridge interfaces (br-<12 hex chars>) while preserving
+// real router LAN bridges such as OpenWrt's "br-lan".
+func isDockerBridge(lname string) bool {
+	if !strings.HasPrefix(lname, "br-") || len(lname) != 15 {
+		return false
+	}
+	for i := 3; i < 15; i++ {
+		c := lname[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }

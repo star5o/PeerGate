@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the canonical PeerGate release version (overridden at build time via -ldflags -X).
-var Version = "0.2.9"
+var Version = "0.2.10"
 
 // Wire framing constants.
 // Magic "PG" (0x50, 0x47) is guaranteed disjoint from WireGuard packet type bytes (1..4).

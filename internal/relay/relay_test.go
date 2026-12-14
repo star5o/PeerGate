@@ -1,0 +1,131 @@
+package relay
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/star5o/peergate/pkg/protocol"
+)
+
+func TestAsymmetricOneWayUDPFallsBackToWSS(t *testing.T) {
+	const secret = "test-relay-secret-asymmetric"
+	hub := NewHub(secret)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	udpAddrStr, err := hub.ServeUDP(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ServeUDP: %v", err)
+	}
+	wsSrv := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	defer wsSrv.Close()
+
+	kpA, _ := protocol.GenerateKeyPair()
+	kpB, _ := protocol.GenerateKeyPair()
+	pubA, _ := protocol.DecodePubKey(kpA.PublicKey)
+	pubB, _ := protocol.DecodePubKey(kpB.PublicKey)
+
+	makeAuthFrame := func(nodeID, pubKey string) []byte {
+		tk := protocol.RelayTicket{
+			NodeID:    nodeID,
+			PubKey:    pubKey,
+			NetworkID: "net-default",
+			ExpiresAt: time.Now().Add(time.Hour).Unix(),
+		}
+		tk.Sign(secret)
+		payload, _ := json.Marshal(tk)
+		frame := make([]byte, protocol.FrameHeaderSize+len(payload))
+		frame[0], frame[1], frame[2], frame[3] = protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayAuth, 0
+		copy(frame[4:], payload)
+		return frame
+	}
+
+	// 1. Peer A sends one-way UDP Auth (simulating multi-homed reply dropped by client OS;
+	// Peer A NEVER sends UDP Keepalive/Data because it never received AuthOK).
+	udpConnA, err := net.Dial("udp4", udpAddrStr)
+	if err != nil {
+		t.Fatalf("dial udp A: %v", err)
+	}
+	defer udpConnA.Close()
+	if _, err := udpConnA.Write(makeAuthFrame("node-a", kpA.PublicKey)); err != nil {
+		t.Fatalf("write udp auth A: %v", err)
+	}
+
+	// Peer A falls back to WSS and authenticates cleanly.
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+	wsA, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws A: %v", err)
+	}
+	defer wsA.Close()
+	if err := wsA.WriteMessage(websocket.BinaryMessage, makeAuthFrame("node-a", kpA.PublicKey)); err != nil {
+		t.Fatalf("ws auth A: %v", err)
+	}
+	_, ack, err := wsA.ReadMessage()
+	if err != nil || len(ack) < 4 || ack[2] != protocol.TypeRelayAuthOK {
+		t.Fatalf("expected WS AuthOK for A, got err=%v ack=%v", err, ack)
+	}
+
+	// 2. Peer B completes full bidirectional UDP auth (Auth -> AuthOK -> Keepalive).
+	udpConnB, err := net.Dial("udp4", udpAddrStr)
+	if err != nil {
+		t.Fatalf("dial udp B: %v", err)
+	}
+	defer udpConnB.Close()
+	if _, err := udpConnB.Write(makeAuthFrame("node-b", kpB.PublicKey)); err != nil {
+		t.Fatalf("udp auth B: %v", err)
+	}
+	buf := make([]byte, 2048)
+	_ = udpConnB.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := udpConnB.Read(buf)
+	if err != nil || n < 4 || buf[2] != protocol.TypeRelayAuthOK {
+		t.Fatalf("expected UDP AuthOK for B, got err=%v n=%d", err, n)
+	}
+	if _, err := udpConnB.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano())); err != nil {
+		t.Fatalf("udp keepalive B: %v", err)
+	}
+	n, err = udpConnB.Read(buf)
+	if err != nil || n < 4 || buf[2] != protocol.TypeRelayKeepalive {
+		t.Fatalf("expected UDP Keepalive echo for B, got err=%v n=%d", err, n)
+	}
+
+	// 3. Peer B sends data to Peer A via UDP: Hub MUST forward over Peer A's WSS
+	// (NOT blackhole to Peer A's unconfirmed one-way UDP address!).
+	wantPayload := []byte("hello-over-wss-bridge")
+	if _, err := udpConnB.Write(protocol.BuildRelayDataFrame(pubA, wantPayload)); err != nil {
+		t.Fatalf("send B->A: %v", err)
+	}
+	_ = wsA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, gotFrame, err := wsA.ReadMessage()
+	if err != nil {
+		t.Fatalf("expected Peer A to receive B's packet over WSS, got err=%v", err)
+	}
+	if len(gotFrame) <= protocol.RelayDataHeader || gotFrame[2] != protocol.TypeRelayData {
+		t.Fatalf("unexpected WSS frame: %v", gotFrame)
+	}
+	if string(gotFrame[protocol.RelayDataHeader:]) != string(wantPayload) {
+		t.Fatalf("payload mismatch: got %q want %q", string(gotFrame[protocol.RelayDataHeader:]), string(wantPayload))
+	}
+
+	// 4. Verify Peer A -> Peer B over WSS bridges cleanly to Peer B's confirmed UDP.
+	replyPayload := []byte("reply-from-wss-to-udp")
+	if err := wsA.WriteMessage(websocket.BinaryMessage, protocol.BuildRelayDataFrame(pubB, replyPayload)); err != nil {
+		t.Fatalf("send A->B: %v", err)
+	}
+	_ = udpConnB.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = udpConnB.Read(buf)
+	if err != nil {
+		t.Fatalf("expected Peer B to receive A's reply over UDP, got err=%v", err)
+	}
+	if string(buf[protocol.RelayDataHeader:n]) != string(replyPayload) {
+		t.Fatalf("reply mismatch: got %q want %q", string(buf[protocol.RelayDataHeader:n]), string(replyPayload))
+	}
+}

@@ -1162,7 +1162,12 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 				if !authed || stale {
 					sendAuth()
 				}
-				_, _ = uconn.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano()))
+				// Only send keepalives AFTER TypeRelayAuthOK proved bidirectional UDP.
+				// Sending keepalives on unauthenticated one-way UDP would fool the relay into
+				// thinking UDP is alive and blackholing return packets instead of using WSS.
+				if authed {
+					_, _ = uconn.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano()))
+				}
 			}
 		}
 	}()
