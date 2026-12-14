@@ -91,7 +91,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev pkg-config
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev libayatana-appindicator3-dev pkg-config
       - name: Build Magpie-style Wails Desktop App
         working-directory: desktop
         shell: bash
@@ -100,10 +100,12 @@ jobs:
           go mod tidy
           if [[ "${{ matrix.target }}" == windows-* ]]; then
             go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../dist-desktop/peergate-desktop.exe .
-            curl -fsSL https://www.wintun.net/builds/wintun-0.14.1.zip -o /tmp/wintun.zip
-            unzip -o /tmp/wintun.zip wintun/bin/amd64/wintun.dll -d /tmp/wintun-ext
-            cp /tmp/wintun-ext/wintun/bin/amd64/wintun.dll ../dist-desktop/wintun.dll
-            (cd ../dist-desktop && zip -q peergate-desktop-windows-amd64.zip peergate-desktop.exe wintun.dll && rm -f peergate-desktop.exe wintun.dll)
+            curl -fsSL https://www.wintun.net/builds/wintun-0.14.1.zip -o ../wintun.zip
+            powershell.exe -NoProfile -Command "Expand-Archive -Path '..\wintun.zip' -DestinationPath '..\wintun-ext' -Force"
+            cp ../wintun-ext/wintun/bin/amd64/wintun.dll ../dist-desktop/wintun.dll
+            powershell.exe -NoProfile -Command "Compress-Archive -Path '..\dist-desktop\peergate-desktop.exe','..\dist-desktop\wintun.dll' -DestinationPath '..\dist-desktop\peergate-desktop-windows-amd64.zip' -Force"
+            rm -f ../dist-desktop/peergate-desktop.exe ../dist-desktop/wintun.dll ../wintun.zip
+            rm -rf ../wintun-ext
           elif [[ "${{ matrix.target }}" == darwin-* ]]; then
             go build -trimpath -ldflags="-s -w" -o ../dist-desktop/peergate-desktop-darwin-arm64 .
           else
