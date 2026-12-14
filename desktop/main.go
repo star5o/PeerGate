@@ -10,8 +10,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -153,14 +151,11 @@ func main() {
 	menu.Add("模式: 自动（直连优先）").OnClick(func(_ *application.Context) {
 		go modeAction(protocol.ModeAuto)
 	})
-	menu.Add("模式: 仅局域网直连").OnClick(func(_ *application.Context) {
+	menu.Add("模式: 仅直连").OnClick(func(_ *application.Context) {
 		go modeAction(protocol.ModeDirectOnly)
 	})
-	menu.Add("模式: 边缘主中继").OnClick(func(_ *application.Context) {
+	menu.Add("模式: 中继转发").OnClick(func(_ *application.Context) {
 		go modeAction(protocol.ModeRelay)
-	})
-	menu.Add("模式: 内置备用中继").OnClick(func(_ *application.Context) {
-		go modeAction(protocol.ModeFallback)
 	})
 	menu.AddSeparator()
 	quitLabel := "退出 PeerGate"
@@ -188,25 +183,55 @@ func main() {
 }
 
 func newAttachedHandler(daemonURL, statePath string, assets http.Handler) http.Handler {
-	target, err := url.Parse(daemonURL)
-	if err != nil {
-		log.Fatalf("invalid --daemon-url %q: %v", daemonURL, err)
-	}
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.Transport = &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   800 * time.Millisecond,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ResponseHeaderTimeout: 15 * time.Second,
-	}
-	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, _ error) {
-		handleOfflineAPI(w, r, daemonURL, statePath)
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   800 * time.Millisecond,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ResponseHeaderTimeout: 15 * time.Second,
+		},
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			proxy.ServeHTTP(w, r)
+			// Read body explicitly: macOS WKWebView WKURLSchemeTask omits Content-Length
+			// on POST fetch(), which caused httputil.ReverseProxy to drop the body (EOF).
+			var bodyBytes []byte
+			if r.Body != nil {
+				bodyBytes, _ = io.ReadAll(io.LimitReader(r.Body, 4<<20))
+			}
+			var bodyReader io.Reader
+			if len(bodyBytes) > 0 {
+				bodyReader = bytes.NewReader(bodyBytes)
+			}
+			outReq, err := http.NewRequestWithContext(r.Context(), r.Method, daemonURL+r.URL.RequestURI(), bodyReader)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			if ct := r.Header.Get("Content-Type"); ct != "" {
+				outReq.Header.Set("Content-Type", ct)
+			} else if len(bodyBytes) > 0 {
+				outReq.Header.Set("Content-Type", "application/json")
+			}
+			outReq.ContentLength = int64(len(bodyBytes))
+
+			resp, err := client.Do(outReq)
+			if err != nil {
+				r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				r.ContentLength = int64(len(bodyBytes))
+				handleOfflineAPI(w, r, daemonURL, statePath)
+				return
+			}
+			defer resp.Body.Close()
+			for k, vals := range resp.Header {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
 			return
 		}
 		assets.ServeHTTP(w, r)
@@ -293,7 +318,8 @@ func handleOfflineAPI(w http.ResponseWriter, r *http.Request, daemonURL, statePa
 
 	case r.Method == http.MethodPost && r.URL.Path == "/api/mode":
 		var req struct {
-			Mode string `json:"mode"`
+			Mode    string  `json:"mode"`
+			RelayID *string `json:"relay_id,omitempty"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -301,10 +327,15 @@ func handleOfflineAPI(w http.ResponseWriter, r *http.Request, daemonURL, statePa
 			return
 		}
 		eng := engine.New(engine.Options{StatePath: statePath})
-		if err := eng.SetMode(req.Mode); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-			return
+		if req.RelayID != nil {
+			_ = eng.SetPreferredRelay(*req.RelayID)
+		}
+		if req.Mode != "" {
+			if err := eng.SetMode(req.Mode); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		snap := eng.Status()
 		snap.LastError = daemonHint()

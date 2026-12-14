@@ -3,7 +3,7 @@
 ; adds CLI to System PATH, and optionally installs & starts the PeerGate Windows background service.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.2"
+  #define AppVersion "0.2.3"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist-desktop\win-stage"

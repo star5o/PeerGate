@@ -31,7 +31,7 @@ import (
 )
 
 const (
-	Version    = "0.2.2"
+	Version    = "0.2.3"
 	DefaultMTU = 1280
 )
 
@@ -44,6 +44,7 @@ type PersistedState struct {
 	PrivateKey       string                     `json:"private_key"`
 	PublicKey        string                     `json:"public_key"`
 	Mode             string                     `json:"mode"`
+	PreferredRelayID string                     `json:"preferred_relay_id,omitempty"`
 	AdvertisedRoutes []string                   `json:"advertised_routes,omitempty"`
 	ManageHosts      *bool                      `json:"manage_hosts,omitempty"`
 	CachedBundle     *protocol.NodeConfigBundle `json:"cached_bundle,omitempty"`
@@ -104,6 +105,7 @@ type StatusSnapshot struct {
 	OverlayIP        string               `json:"overlay_ip"`
 	Role             string               `json:"role"`
 	Mode             string               `json:"mode"`
+	PreferredRelayID string               `json:"preferred_relay_id,omitempty"`
 	PrimaryPath      string               `json:"primary_path"`
 	AvgRTTMs         float64              `json:"avg_rtt_ms"`
 	DirectPort       uint16               `json:"direct_port"`
@@ -396,6 +398,7 @@ func (e *Engine) Start(parentCtx context.Context) error {
 	if mode == "" {
 		mode = protocol.ModeAuto
 	}
+	prefRelay := e.state.PreferredRelayID
 	cached := e.state.CachedBundle
 	e.mu.Unlock()
 
@@ -419,6 +422,7 @@ func (e *Engine) Start(parentCtx context.Context) error {
 		ProbeInterval: e.opts.ProbeInterval,
 	})
 	bind.SetMode(mode)
+	bind.SetPreferredRelay(prefRelay)
 
 	auditingTUN := NewAuditingTUN(rawTUN, e.acl, bind)
 	wgLogger := device.NewLogger(device.LogLevelError, "[peergate-wg] ")
@@ -583,6 +587,20 @@ func (e *Engine) SetMode(mode string) error {
 	return nil
 }
 
+// SetPreferredRelay pins a specific relay ID when routing via relay (empty = auto-pick best).
+func (e *Engine) SetPreferredRelay(relayID string) error {
+	relayID = strings.TrimSpace(relayID)
+	e.mu.Lock()
+	e.state.PreferredRelayID = relayID
+	_ = e.saveStateLocked()
+	bind := e.bind
+	e.mu.Unlock()
+	if bind != nil {
+		bind.SetPreferredRelay(relayID)
+	}
+	return nil
+}
+
 // TriggerProbe forces an immediate direct LAN/campus probe cycle.
 func (e *Engine) TriggerProbe() {
 	e.mu.RLock()
@@ -623,6 +641,7 @@ func (e *Engine) Status() StatusSnapshot {
 		NodeID:           st.NodeID,
 		NodeName:         st.NodeName,
 		Mode:             st.Mode,
+		PreferredRelayID: st.PreferredRelayID,
 		PrimaryPath:      protocol.PathNone,
 		AdvertisedRoutes: append([]string{}, st.AdvertisedRoutes...),
 		ApprovedRoutes:   []string{},

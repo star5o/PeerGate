@@ -133,8 +133,9 @@ type Bind struct {
 	closed      bool
 	ctx         context.Context
 	cancel      context.CancelFunc
-	mode        string // auto | direct | bj | hk
-	ticket      protocol.RelayTicket
+	mode             string // auto | direct | relay | fallback
+	preferredRelayID string // optional pinned relay ID when mode == relay
+	ticket           protocol.RelayTicket
 	directConn  *net.UDPConn
 	actualPort  uint16
 	peers       map[[32]byte]*peerState
@@ -295,8 +296,28 @@ func (b *Bind) SetMode(mode string) {
 	}
 	b.mu.Lock()
 	b.mode = mode
+	b.refreshPeerPathsLocked()
 	b.mu.Unlock()
 	b.TriggerProbe()
+}
+
+// SetPreferredRelay pins a specific relay ID when routing in relay mode (empty = auto-pick best).
+func (b *Bind) SetPreferredRelay(relayID string) {
+	b.mu.Lock()
+	b.preferredRelayID = strings.TrimSpace(relayID)
+	b.refreshPeerPathsLocked()
+	b.mu.Unlock()
+}
+
+func (b *Bind) refreshPeerPathsLocked() {
+	for pub, ps := range b.peers {
+		pt, _, _, _, epDesc, rtt := b.pickTransportLocked(pub, ps, b.mode)
+		ps.activePath = pt
+		ps.activeEP = epDesc
+		if rtt > 0 {
+			ps.activeRTTMs = rtt
+		}
+	}
 }
 
 // Mode returns current routing mode.
@@ -535,6 +556,10 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 func (b *Bind) pickTransport(pub [32]byte, ps *peerState, mode string) (pathType string, directAddr *net.UDPAddr, rc *relayClient, useWS bool, epDesc string, rtt float64) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	return b.pickTransportLocked(pub, ps, mode)
+}
+
+func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pathType string, directAddr *net.UDPAddr, rc *relayClient, useWS bool, epDesc string, rtt float64) {
 	now := time.Now()
 
 	// P0: Direct LAN/Campus UDP (allowed in ModeAuto and ModeDirectOnly)
@@ -558,6 +583,13 @@ func (b *Bind) pickTransport(pub [32]byte, ps *peerState, mode string) (pathType
 		return protocol.PathNone, nil, nil, false, "", 0
 	}
 
+	// Explicit relay pinning (supports any number of configured relays, including built-in control relay)
+	if mode == protocol.ModeRelay && b.preferredRelayID != "" {
+		if rc, ws, pt, desc, r := b.findHealthyRelayByIDLocked(b.preferredRelayID); rc != nil {
+			return pt, nil, rc, ws, desc, r
+		}
+	}
+
 	// Mode-specific relay pinning
 	if mode == protocol.ModeRelay {
 		if rc, ws, pt, desc, r := b.findHealthyRelayLocked("edge"); rc != nil {
@@ -577,6 +609,39 @@ func (b *Bind) pickTransport(pub [32]byte, ps *peerState, mode string) (pathType
 		}
 	}
 	return protocol.PathNone, nil, nil, false, "", 0
+}
+
+func (b *Bind) findHealthyRelayByIDLocked(relayID string) (*relayClient, bool, string, string, float64) {
+	rc, ok := b.relays[relayID]
+	if !ok {
+		return nil, false, protocol.PathNone, "", 0
+	}
+	tier := protocol.NormalizeRegion(rc.info.Region)
+	rc.mu.RLock()
+	udpOK := !b.opts.DisableUDP && rc.udpAuthed && rc.udpConn != nil && time.Since(rc.udpSeen) < 35*time.Second
+	wsOK := rc.wsAuthed && rc.wsConn != nil && !rc.closed
+	uRTT, wRTT := rc.udpRTTMs, rc.wsRTTMs
+	rc.mu.RUnlock()
+
+	if udpOK {
+		pt := protocol.PathRelayUDP
+		if tier == "lan" {
+			pt = protocol.PathLANRelay
+		} else if tier == "fallback" {
+			pt = protocol.PathFallbackWSS
+		}
+		return rc, false, pt, rc.info.UDPAddr, uRTT
+	}
+	if wsOK {
+		pt := protocol.PathRelayWSS
+		if tier == "lan" {
+			pt = protocol.PathLANRelay
+		} else if tier == "fallback" {
+			pt = protocol.PathFallbackWSS
+		}
+		return rc, true, pt, rc.info.WSSURL, wRTT
+	}
+	return nil, false, protocol.PathNone, "", 0
 }
 
 func (b *Bind) findHealthyRelayLocked(region string) (*relayClient, bool, string, string, float64) {
@@ -663,8 +728,10 @@ func (b *Bind) directReadLoop(udpConn *net.UDPConn) {
 				addrCopy := *addr
 				ps.directAddr = &addrCopy
 				ps.directSeen = time.Now()
-				ps.activePath = protocol.PathDirect
-				ps.activeEP = addr.String()
+				if b.mode == protocol.ModeAuto || b.mode == protocol.ModeDirectOnly {
+					ps.activePath = protocol.PathDirect
+					ps.activeEP = addr.String()
+				}
 			}
 		} else {
 			addrCopy := *addr

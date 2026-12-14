@@ -351,7 +351,7 @@ export default function App() {
                 </span>
               </div>
               <p className="text-xs text-muted-foreground">
-                {publicURL} · v{overview?.version || '0.2.2'} · {currentUser?.username || 'admin'} ({currentUser?.role || 'owner'})
+                {publicURL} · v{overview?.version || '0.2.3'} · {currentUser?.username || 'admin'} ({currentUser?.role || 'owner'})
               </p>
             </div>
           </div>

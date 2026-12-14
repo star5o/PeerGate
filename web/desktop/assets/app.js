@@ -110,9 +110,28 @@
       tbtn.className = 'btn primary';
     }
 
+    const uiMode = (st.mode === 'fallback') ? 'relay' : (st.mode || 'auto');
     document.querySelectorAll('#modeSeg button').forEach((b) => {
-      b.classList.toggle('on', b.dataset.mode === (st.mode || 'auto'));
+      b.classList.toggle('on', b.dataset.mode === uiMode);
     });
+
+    const relays = st.relays || [];
+    const prefRelay = st.preferred_relay_id || '';
+    const rSel = $('relaySelect');
+    if (rSel) {
+      if (uiMode === 'relay' && relays.length > 0) {
+        rSel.style.display = '';
+        const optsHtml = `<option value="">自动选最优中继</option>` +
+          relays.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('');
+        if (rSel.dataset.sig !== optsHtml) {
+          rSel.innerHTML = optsHtml;
+          rSel.dataset.sig = optsHtml;
+        }
+        if (document.activeElement !== rSel) rSel.value = prefRelay;
+      } else {
+        rSel.style.display = 'none';
+      }
+    }
 
     $('netLabel').textContent = st.joined ? `${st.network_name || 'PeerGate'} · ${st.node_name || ''}` : '未加入网络，请在左侧「入网绑定」输入邀请码';
     $('heroIP').textContent = st.overlay_ip || '—';
@@ -155,26 +174,38 @@
         </tr>`).join('')
       : '<tr><td colspan="7" class="empty">暂无连接记录</td></tr>';
 
-    const relays = st.relays || [];
     $('relaysBody').innerHTML = relays.length
-      ? relays.map((r) => `<tr>
+      ? relays.map((r) => {
+          const pinned = uiMode === 'relay' && prefRelay === r.id;
+          return `<tr>
           <td><b>${esc(r.name)}</b></td>
           <td><span class="pill">${esc(r.region)}</span></td>
           <td class="mono">P${r.priority}</td>
           <td class="mono">${esc(r.udp_addr || '—')}</td>
           <td class="mono">${esc(r.wss_url || '—')}</td>
           <td class="mono">${r.cert_sha256 ? esc(r.cert_sha256.slice(0, 12)) + '…' : 'CA'}</td>
-        </tr>`).join('')
-      : '<tr><td colspan="6" class="empty">未配置中继</td></tr>';
+          <td><button class="btn ${pinned ? 'primary' : ''}" data-pin-relay="${esc(pinned ? '' : r.id)}">${pinned ? '已指定 ✓' : '指定此中继'}</button></td>
+        </tr>`;
+        }).join('')
+      : '<tr><td colspan="7" class="empty">未配置中继</td></tr>';
 
     $('localEps').textContent = (st.direct_endpoints && st.direct_endpoints.length)
       ? st.direct_endpoints.join('  ·  ')
       : '未监听或未获取到局域网地址';
   }
 
-  document.addEventListener('click', (e) => {
+  document.addEventListener('click', async (e) => {
     const cp = e.target.closest('[data-copy]');
-    if (cp) copyText(cp.dataset.copy);
+    if (cp) { copyText(cp.dataset.copy); return; }
+    const pin = e.target.closest('[data-pin-relay]');
+    if (pin) {
+      const rid = pin.dataset.pinRelay;
+      try {
+        const st = await api('/api/mode', 'POST', { mode: 'relay', relay_id: rid });
+        render(st);
+        showToast(rid ? '已指定中继节点' : '已切换为自动选择最优中继');
+      } catch (err) { showToast(err.message); }
+    }
   });
   $('heroIP').addEventListener('click', () => copyText($('heroIP').textContent));
 
@@ -208,6 +239,15 @@
         showToast('已切换模式：' + btn.textContent);
       } catch (err) { showToast(err.message); }
     });
+  });
+
+  $('relaySelect')?.addEventListener('change', async (e) => {
+    try {
+      const rid = e.target.value;
+      const st = await api('/api/mode', 'POST', { mode: 'relay', relay_id: rid });
+      render(st);
+      showToast(rid ? ('已指定中继：' + e.target.selectedOptions[0].textContent) : '已恢复自动选最优中继');
+    } catch (err) { showToast(err.message); }
   });
 
   $('hostsToggle')?.addEventListener('change', async (e) => {

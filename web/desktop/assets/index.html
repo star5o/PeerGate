@@ -31,7 +31,7 @@
           <circle cx="52" cy="37" r="2.2" fill="#10B981"/>
         </svg>
         <span>PeerGate</span>
-        <span class="brand-sub">v0.2.2</span>
+        <span class="brand-sub">v0.2.3</span>
       </div>
 
       <nav class="nav" id="nav">
@@ -78,11 +78,11 @@
         <div class="topbar-title" id="topTitle">概览</div>
         <div class="topbar-actions">
           <div class="seg-ctrl" id="modeSeg" title="选路模式">
-            <button data-mode="auto" class="on">自动</button>
-            <button data-mode="direct">仅直连</button>
-            <button data-mode="relay">主中继</button>
-            <button data-mode="fallback">备用</button>
+            <button data-mode="auto" class="on" title="优先直连，不通自动走最优中继">自动</button>
+            <button data-mode="direct" title="仅点对点直连，绝不经中继转发">仅直连</button>
+            <button data-mode="relay" title="强制经中继转发（可按需指定具体中继节点）">中继</button>
           </div>
+          <select class="relay-sel" id="relaySelect" title="中继模式下指定使用的中继节点" style="display:none"></select>
           <button class="btn" id="probeBtn" title="立即探测局域网直连">探测直连</button>
           <button class="btn primary" id="toggleBtn">连接</button>
         </div>
@@ -163,7 +163,7 @@
             </div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>中继名称</th><th>区域</th><th>优先级</th><th>UDP 地址</th><th>WSS 地址</th><th>证书固定</th></tr></thead>
+                <thead><tr><th>中继名称</th><th>类型</th><th>优先级</th><th>UDP 地址</th><th>WSS 地址</th><th>证书固定</th><th>操作</th></tr></thead>
                 <tbody id="relaysBody"></tbody>
               </table>
             </div>
