@@ -2,6 +2,8 @@
   const $ = (id) => document.getElementById(id);
   const views = { overview: '概览', peers: '节点', flows: '连接审计', routing: '选路与中继', join: '入网绑定' };
   let lastStatus = null;
+  let lastUpdateInfo = null;
+  let didInitialRoute = false;
 
   // Detect macOS desktop window to reserve traffic-light safe area
   if (/Mac/i.test(navigator.platform || navigator.userAgent)) {
@@ -18,15 +20,17 @@
     localStorage.setItem('pg_desktop_theme', next);
   });
 
+  function switchView(v) {
+    document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('on', b.dataset.view === v));
+    document.querySelectorAll('.view').forEach((s) => s.classList.toggle('on', s.id === 'view-' + v));
+    $('topTitle').textContent = views[v] || v;
+  }
+
   // Navigation
   document.querySelectorAll('#nav button[data-view]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const v = btn.dataset.view;
-      document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('on', b === btn));
-      document.querySelectorAll('.view').forEach((s) => s.classList.toggle('on', s.id === 'view-' + v));
-      $('topTitle').textContent = views[v] || v;
-    });
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
+  $('goJoinBtn')?.addEventListener('click', () => switchView('join'));
 
   function showToast(msg) {
     const el = $('toast');
@@ -98,8 +102,14 @@
   function render(st) {
     lastStatus = st;
     if (st.version && $('versionBadge')) {
-      $('versionBadge').textContent = st.version.startsWith('v') ? st.version : ('v' + st.version);
+      const label = st.version.startsWith('v') ? st.version : ('v' + st.version);
+      $('versionBadge').childNodes[0].textContent = label;
     }
+    if (!didInitialRoute) {
+      didInitialRoute = true;
+      if (!st.joined) switchView('join');
+    }
+    if ($('onboardCta')) $('onboardCta').style.display = st.joined ? 'none' : '';
     const dot = $('sideDot');
     dot.className = 'dot ' + (st.running ? (st.control_online ? 'ok' : 'warn') : (st.last_error ? 'err' : ''));
     $('sideStatus').textContent = st.running ? (st.control_online ? '已连接' : '离线缓存运行') : '已断开';
@@ -287,9 +297,80 @@
     } catch (err) { showToast('入网失败: ' + err.message); }
   });
 
+  async function checkForUpdate(force = false, openModal = false) {
+    if (openModal) {
+      $('updateModal').style.display = 'flex';
+      $('updTitle').textContent = '检查更新';
+      $('updMeta').textContent = '正在连接 GitHub Releases 检查最新版本…';
+      $('updNotes').textContent = '';
+      $('updApplyBtn').style.display = 'none';
+      $('updOpenBtn').style.display = 'none';
+    }
+    try {
+      const info = await api('/api/update' + (force ? '?force=1' : ''));
+      lastUpdateInfo = info;
+      $('updateDot')?.classList.toggle('show', Boolean(info.update_available));
+      if (openModal) renderUpdateModal(info);
+    } catch (err) {
+      if (openModal) {
+        $('updTitle').textContent = '检查更新失败';
+        $('updMeta').textContent = err.message;
+        $('updNotes').textContent = '请检查当前网络连接或稍后重试。';
+      }
+    }
+  }
+
+  function renderUpdateModal(info) {
+    if (info.update_available) {
+      $('updTitle').textContent = `发现新版本 v${info.latest_version}`;
+      const sizeMB = info.asset_size ? ` · ${(info.asset_size / 1048576).toFixed(1)} MB` : '';
+      $('updMeta').textContent = `当前版本 v${info.current_version} → 最新版本 v${info.latest_version}${sizeMB}`;
+      $('updNotes').textContent = info.release_notes || '包含最新功能优化与稳定性修复（下载时自动校验 SHA-256）。';
+      $('updApplyBtn').style.display = info.can_auto_apply ? '' : 'none';
+      $('updApplyBtn').disabled = false;
+      $('updApplyBtn').textContent = '立即自动更新';
+    } else {
+      $('updTitle').textContent = '当前已是最新版本';
+      $('updMeta').textContent = `当前版本 v${info.current_version}（最新 v${info.latest_version}）`;
+      $('updNotes').textContent = info.release_notes || '无需更新。';
+      $('updApplyBtn').style.display = 'none';
+    }
+    $('updOpenBtn').style.display = info.release_url ? '' : 'none';
+  }
+
+  $('versionBadge')?.addEventListener('click', () => checkForUpdate(true, true));
+  $('checkUpdateBtn')?.addEventListener('click', () => checkForUpdate(true, true));
+  $('updRecheckBtn')?.addEventListener('click', () => checkForUpdate(true, true));
+  $('updCloseBtn')?.addEventListener('click', () => { $('updateModal').style.display = 'none'; });
+  $('updateModal')?.addEventListener('click', (e) => {
+    if (e.target === $('updateModal')) $('updateModal').style.display = 'none';
+  });
+  $('updOpenBtn')?.addEventListener('click', async () => {
+    if (!lastUpdateInfo?.release_url) return;
+    try { await api('/api/open-url', 'POST', { url: lastUpdateInfo.release_url }); }
+    catch (err) { showToast(err.message); }
+  });
+  $('updApplyBtn')?.addEventListener('click', async () => {
+    const btn = $('updApplyBtn');
+    btn.disabled = true;
+    btn.textContent = '正在下载并校验 SHA-256…';
+    try {
+      const res = await api('/api/update/apply', 'POST');
+      showToast(res.message || '更新已启动');
+      $('updMeta').textContent = res.message || '正在重启应用…';
+      if (!res.relaunching) btn.disabled = false;
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = '立即自动更新';
+      showToast(err.message);
+      $('updMeta').textContent = '更新失败: ' + err.message;
+    }
+  });
+
   async function poll() {
     try { render(await api('/api/status')); } catch (_) {}
   }
   poll();
   setInterval(poll, 2500);
+  setTimeout(() => checkForUpdate(false, false), 3000);
 })();

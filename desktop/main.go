@@ -51,6 +51,7 @@ func main() {
 		startAction func()
 		stopAction  func()
 		modeAction  func(string)
+		quitDesktop func()
 	)
 
 	wailsAssets := application.BundledAssetFileServer(desktopassets.AssetsFS())
@@ -70,7 +71,21 @@ func main() {
 		localSrv := localapi.New(eng)
 		apiHandler := localSrv.Handler()
 		uiHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/api/") {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/update":
+				handleDesktopUpdateCheck(w, r)
+				return
+			case r.Method == http.MethodPost && r.URL.Path == "/api/update/apply":
+				handleDesktopUpdateApply(w, r, "", func() {
+					if quitDesktop != nil {
+						quitDesktop()
+					}
+				})
+				return
+			case r.Method == http.MethodPost && r.URL.Path == "/api/open-url":
+				handleOpenURL(w, r)
+				return
+			case strings.HasPrefix(r.URL.Path, "/api/"):
 				apiHandler.ServeHTTP(w, r)
 				return
 			}
@@ -89,7 +104,11 @@ func main() {
 	} else {
 		log.Printf("PeerGate Desktop starting in attached daemon-proxy mode (target=%s)", daemonURL)
 		go syncDaemonVersion(daemonURL, *statePath)
-		uiHandler = newAttachedHandler(daemonURL, *statePath, wailsAssets)
+		uiHandler = newAttachedHandler(daemonURL, *statePath, wailsAssets, func() {
+			if quitDesktop != nil {
+				quitDesktop()
+			}
+		})
 		startAction = func() {
 			if !daemonAlive(daemonURL) {
 				if err := ensureDaemonInstalled(daemonURL, *statePath); err != nil {
@@ -116,6 +135,12 @@ func main() {
 			ApplicationShouldTerminateAfterLastWindowClosed: false,
 		},
 	})
+	quitDesktop = func() {
+		if eng != nil {
+			eng.Stop()
+		}
+		app.Quit()
+	}
 
 	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title:            "PeerGate",
@@ -184,7 +209,7 @@ func main() {
 	}
 }
 
-func newAttachedHandler(daemonURL, statePath string, assets http.Handler) http.Handler {
+func newAttachedHandler(daemonURL, statePath string, assets http.Handler, quitFunc func()) http.Handler {
 	client := &http.Client{
 		Transport: &http.Transport{
 			DialContext: (&net.Dialer{
@@ -196,6 +221,17 @@ func newAttachedHandler(daemonURL, statePath string, assets http.Handler) http.H
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/update":
+			handleDesktopUpdateCheck(w, r)
+			return
+		case r.Method == http.MethodPost && r.URL.Path == "/api/update/apply":
+			handleDesktopUpdateApply(w, r, daemonURL, quitFunc)
+			return
+		case r.Method == http.MethodPost && r.URL.Path == "/api/open-url":
+			handleOpenURL(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			// Read body explicitly: macOS WKWebView WKURLSchemeTask omits Content-Length
 			// on POST fetch(), which caused httputil.ReverseProxy to drop the body (EOF).

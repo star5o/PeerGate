@@ -31,7 +31,7 @@
           <circle cx="52" cy="37" r="2.2" fill="#10B981"/>
         </svg>
         <span>PeerGate</span>
-        <span class="brand-sub" id="versionBadge">v0.2.4</span>
+        <button class="brand-sub" id="versionBadge" type="button" title="点击检查更新">v0.2.5<span class="upd-dot" id="updateDot"></span></button>
       </div>
 
       <nav class="nav" id="nav">
@@ -69,7 +69,10 @@
           <span class="dot" id="sideDot"></span>
           <span id="sideStatus">未连接</span>
         </div>
-        <button class="btn icon-only" id="themeBtn" title="切换明暗主题">◐</button>
+        <div style="display:flex;gap:4px">
+          <button class="btn icon-only" id="checkUpdateBtn" title="检查更新">↻</button>
+          <button class="btn icon-only" id="themeBtn" title="切换明暗主题">◐</button>
+        </div>
       </div>
     </aside>
 
@@ -120,6 +123,9 @@
             </div>
             <div class="peer-list" id="overviewPeers">
               <div class="empty">暂无授权节点，请先前往「入网绑定」输入邀请码</div>
+            </div>
+            <div id="onboardCta" style="display:none;margin-top:12px">
+              <button class="btn primary" type="button" id="goJoinBtn">首次使用？前往入网绑定 →</button>
             </div>
           </div>
         </section>
@@ -194,6 +200,14 @@
         </section>
 
         <section class="view" id="view-join">
+          <div class="card onboard-guide">
+            <div class="card-title" style="margin-bottom:6px">3 步快速入网指引</div>
+            <ol class="guide-steps">
+              <li>登录管理员部署的 <b>PeerGate Web 控制台</b>，在左侧「邀请码」页面生成一个邀请码（如 <code>PG-XXXX-XXXX</code>）。</li>
+              <li>在下方填入控制台地址与邀请码，可自定义本机名称（生成 <code>名称.pg</code> 主机名）。</li>
+              <li>点击 <b>「加入并自动连接」</b>，首次使用会弹出系统管理员授权以安装后台服务（之后升级全自动免密）。</li>
+            </ol>
+          </div>
           <div class="card">
             <div class="card-head">
               <div>
@@ -210,6 +224,23 @@
             </form>
           </div>
         </section>
+      </div>
+    </div>
+  </div>
+  <div class="modal-backdrop" id="updateModal" style="display:none">
+    <div class="modal-card">
+      <div class="card-head" style="margin-bottom:8px">
+        <div>
+          <div class="card-title" id="updTitle">检查更新</div>
+          <div class="card-sub" id="updMeta">正在连接 GitHub Releases…</div>
+        </div>
+        <button class="btn" id="updCloseBtn" type="button">关闭</button>
+      </div>
+      <pre class="upd-notes" id="updNotes"></pre>
+      <div class="upd-actions">
+        <button class="btn primary" id="updApplyBtn" type="button" style="display:none">立即自动更新</button>
+        <button class="btn" id="updOpenBtn" type="button" style="display:none">打开发布页</button>
+        <button class="btn" id="updRecheckBtn" type="button">重新检查</button>
       </div>
     </div>
   </div>

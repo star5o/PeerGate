@@ -128,13 +128,68 @@ html, body {
 .brand svg { width: 20px; height: 20px; color: var(--fg); }
 .brand-sub {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 10.5px;
   font-weight: 500;
   color: var(--muted);
   background: var(--pill);
-  padding: 1px 6px;
+  border: 0;
+  padding: 2px 7px;
   border-radius: 999px;
+  cursor: pointer;
+  --wails-draggable: no-drag;
 }
+.brand-sub:hover { background: var(--pill-hover); color: var(--fg); }
+.upd-dot {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+}
+.upd-dot.show { display: inline-block; }
+.onboard-guide { border-left: 3px solid var(--accent); }
+.guide-steps {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--fg-2);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 18, 28, .48);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 90;
+  padding: 20px;
+}
+.modal-card {
+  width: min(460px, 100%);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 16px 18px;
+}
+.upd-notes {
+  margin: 10px 0 14px;
+  padding: 10px 12px;
+  max-height: 200px;
+  overflow: auto;
+  background: var(--card-2);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  font: 12px/1.55 var(--code);
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.upd-actions { display: flex; gap: 8px; justify-content: flex-end; }
 
 .nav {
   display: flex;

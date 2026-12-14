@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/star5o/peergate/pkg/engine"
+	"github.com/star5o/peergate/pkg/updater"
 	"github.com/star5o/peergate/web/desktop"
 )
 
@@ -54,6 +55,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/routes", s.handleRoutes)
 	mux.HandleFunc("POST /api/hosts", s.handleHosts)
 	mux.HandleFunc("POST /api/restart", s.handleRestart)
+	mux.HandleFunc("GET /api/update", s.handleUpdateCheck)
 	mux.HandleFunc("GET /api/flows", s.handleFlows)
 	mux.HandleFunc("/", s.handleAssets)
 	return mux
@@ -190,6 +192,20 @@ func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(120 * time.Millisecond)
 		fn()
 	}()
+}
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	component := strings.TrimSpace(r.URL.Query().Get("component"))
+	if component == "" {
+		component = "cli"
+	}
+	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+	info, err := updater.Check(r.Context(), engine.Version, component, force)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) handleAssets(w http.ResponseWriter, r *http.Request) {

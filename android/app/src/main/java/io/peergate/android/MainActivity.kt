@@ -5,10 +5,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -44,6 +47,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+
+data class AndroidUpdateInfo(
+    val currentVersion: String,
+    val latestVersion: String,
+    val updateAvailable: Boolean,
+    val releaseUrl: String,
+    val releaseNotes: String,
+    val apkUrl: String,
+    val checksumsUrl: String,
+)
 
 data class PeerItemUI(
     val name: String,
@@ -106,6 +124,16 @@ fun PeerGateScreen() {
     var inviteCode by remember { mutableStateOf("") }
     var deviceName by remember { mutableStateOf(Build.MODEL ?: "android") }
     var joining by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<AndroidUpdateInfo?>(null) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var downloadingUpdate by remember { mutableStateOf(false) }
+    var updateError by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        val info = withContext(Dispatchers.IO) { checkAndroidUpdate(ctx) }
+        if (info != null) updateInfo = info
+    }
 
     val vpnLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
@@ -159,11 +187,42 @@ fun PeerGateScreen() {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    IconButton(onClick = {
-                        ctx.startService(Intent(ctx, PeerGateVpnService::class.java).apply { action = PeerGateVpnService.ACTION_PROBE })
-                        Toast.makeText(ctx, "已触发直连探测", Toast.LENGTH_SHORT).show()
-                    }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "探测直连")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = {
+                            showUpdateDialog = true
+                            checkingUpdate = true
+                            updateError = ""
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    try {
+                                        checkAndroidUpdate(ctx) to ""
+                                    } catch (e: Exception) {
+                                        null to (e.message ?: "检查更新失败")
+                                    }
+                                }
+                                checkingUpdate = false
+                                if (res.first != null) updateInfo = res.first else updateError = res.second
+                            }
+                        }) {
+                            Box {
+                                Icon(Icons.Default.SystemUpdate, contentDescription = "检查更新")
+                                if (updateInfo?.updateAvailable == true) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .align(Alignment.TopEnd)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF189A58))
+                                    )
+                                }
+                            }
+                        }
+                        IconButton(onClick = {
+                            ctx.startService(Intent(ctx, PeerGateVpnService::class.java).apply { action = PeerGateVpnService.ACTION_PROBE })
+                            Toast.makeText(ctx, "已触发直连探测", Toast.LENGTH_SHORT).show()
+                        }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "探测直连")
+                        }
                     }
                 }
             }
@@ -219,9 +278,10 @@ fun PeerGateScreen() {
 
                         // Mode selector chips
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("auto" to "自动", "direct" to "仅直连", "relay" to "主中继", "fallback" to "备用").forEach { (m, label) ->
+                            val activeMode = if (status.mode == "fallback") "relay" else status.mode
+                            listOf("auto" to "自动", "direct" to "仅直连", "relay" to "中继").forEach { (m, label) ->
                                 FilterChip(
-                                    selected = status.mode == m,
+                                    selected = activeMode == m,
                                     onClick = {
                                         val c = PeerGateVpnService.getOrCreateClient(ctx)
                                         scope.launch(Dispatchers.IO) {
@@ -373,6 +433,88 @@ fun PeerGateScreen() {
             }
         }
     }
+
+    if (showUpdateDialog) {
+        val info = updateInfo
+        AlertDialog(
+            onDismissRequest = { if (!downloadingUpdate) showUpdateDialog = false },
+            title = {
+                Text(
+                    when {
+                        checkingUpdate -> "正在检查更新…"
+                        info?.updateAvailable == true -> "发现新版本 v${info.latestVersion}"
+                        info != null -> "当前已是最新版本"
+                        else -> "检查更新"
+                    }
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (info != null) {
+                        Text(
+                            "当前版本: v${info.currentVersion}  ·  最新: v${info.latestVersion}",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (info.releaseNotes.isNotBlank()) {
+                            Text(info.releaseNotes.take(400), fontSize = 12.sp)
+                        }
+                    }
+                    if (updateError.isNotBlank()) {
+                        Text(updateError, color = Color(0xFFD64545), fontSize = 12.sp)
+                    }
+                    if (downloadingUpdate) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text("正在下载 APK 并校验 SHA-256…", fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                if (info?.updateAvailable == true && info.apkUrl.isNotBlank()) {
+                    Button(
+                        enabled = !downloadingUpdate,
+                        onClick = {
+                            downloadingUpdate = true
+                            updateError = ""
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    downloadAndVerifyApk(ctx, info)
+                                }
+                                downloadingUpdate = false
+                                res.onSuccess { apkFile ->
+                                    showUpdateDialog = false
+                                    installApkFile(ctx, apkFile)
+                                }.onFailure { err ->
+                                    updateError = err.message ?: "下载更新失败"
+                                }
+                            }
+                        },
+                    ) {
+                        Text(if (downloadingUpdate) "下载中…" else "下载并安装")
+                    }
+                } else {
+                    TextButton(onClick = { showUpdateDialog = false }) { Text("确定") }
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (info != null && info.releaseUrl.isNotBlank()) {
+                        TextButton(
+                            enabled = !downloadingUpdate,
+                            onClick = {
+                                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.releaseUrl)))
+                            },
+                        ) { Text("发布页") }
+                    }
+                    if (info?.updateAvailable == true) {
+                        TextButton(enabled = !downloadingUpdate, onClick = { showUpdateDialog = false }) {
+                            Text("稍后")
+                        }
+                    }
+                }
+            },
+        )
+    }
 }
 
 private fun startVpnService(ctx: Context) {
@@ -444,4 +586,131 @@ private fun copyToClipboard(ctx: Context, text: String) {
     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("PeerGate IP", text))
     Toast.makeText(ctx, "已复制 $text", Toast.LENGTH_SHORT).show()
+}
+
+private fun appVersionName(ctx: Context): String {
+    return try {
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "0.2.5"
+    } catch (_: Exception) {
+        "0.2.5"
+    }
+}
+
+private fun compareSemver(a: String, b: String): Int {
+    fun parts(v: String): List<Int> =
+        v.trim().removePrefix("v").removePrefix("V").substringBefore("-").split(".").map { it.toIntOrNull() ?: 0 }
+    val pa = parts(a)
+    val pb = parts(b)
+    for (i in 0 until 3) {
+        val va = pa.getOrElse(i) { 0 }
+        val vb = pb.getOrElse(i) { 0 }
+        if (va != vb) return va.compareTo(vb)
+    }
+    return 0
+}
+
+private fun checkAndroidUpdate(ctx: Context): AndroidUpdateInfo? {
+    val cur = appVersionName(ctx).removePrefix("v")
+    val conn = (URL("https://api.github.com/repos/star5o/PeerGate/releases/latest").openConnection() as HttpURLConnection).apply {
+        connectTimeout = 10_000
+        readTimeout = 12_000
+        setRequestProperty("Accept", "application/vnd.github+json")
+        setRequestProperty("User-Agent", "PeerGate-Android/$cur")
+    }
+    try {
+        if (conn.responseCode != 200) return null
+        val body = conn.inputStream.bufferedReader().use { it.readText() }
+        val obj = JSONObject(body)
+        val latest = obj.optString("tag_name").removePrefix("v").trim()
+        val htmlUrl = obj.optString("html_url")
+        val notes = obj.optString("body").trim()
+        val assets = obj.optJSONArray("assets") ?: JSONArray()
+        var apkUrl = ""
+        var sumsUrl = ""
+        for (i in 0 until assets.length()) {
+            val a = assets.getJSONObject(i)
+            when (a.optString("name")) {
+                "PeerGate-android-release.apk" -> apkUrl = a.optString("browser_download_url")
+                "SHA256SUMS.txt" -> sumsUrl = a.optString("browser_download_url")
+            }
+        }
+        return AndroidUpdateInfo(
+            currentVersion = cur,
+            latestVersion = latest,
+            updateAvailable = latest.isNotBlank() && compareSemver(cur, latest) < 0,
+            releaseUrl = htmlUrl,
+            releaseNotes = notes,
+            apkUrl = apkUrl,
+            checksumsUrl = sumsUrl,
+        )
+    } finally {
+        conn.disconnect()
+    }
+}
+
+private fun downloadAndVerifyApk(ctx: Context, info: AndroidUpdateInfo): Result<File> = runCatching {
+    var expectedHash = ""
+    if (info.checksumsUrl.isNotBlank()) {
+        val c = (URL(info.checksumsUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            setRequestProperty("User-Agent", "PeerGate-Android-Updater")
+        }
+        try {
+            if (c.responseCode == 200) {
+                c.inputStream.bufferedReader().forEachLine { line ->
+                    val cols = line.trim().split(Regex("\\s+"))
+                    if (cols.size >= 2 && cols[1].removePrefix("*") == "PeerGate-android-release.apk") {
+                        expectedHash = cols[0].lowercase()
+                    }
+                }
+            }
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
+    val outFile = File(dir, "PeerGate-${info.latestVersion}.apk")
+    val conn = (URL(info.apkUrl).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 15_000
+        readTimeout = 120_000
+        instanceFollowRedirects = true
+        setRequestProperty("User-Agent", "PeerGate-Android-Updater")
+    }
+    try {
+        if (conn.responseCode != 200) error("下载失败 (HTTP ${conn.responseCode})")
+        val md = MessageDigest.getInstance("SHA-256")
+        conn.inputStream.use { input ->
+            FileOutputStream(outFile).use { output ->
+                val buf = ByteArray(32 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    output.write(buf, 0, n)
+                    md.update(buf, 0, n)
+                }
+            }
+        }
+        if (expectedHash.isNotBlank()) {
+            val got = md.digest().joinToString("") { "%02x".format(it) }
+            if (got != expectedHash) {
+                outFile.delete()
+                error("APK SHA-256 校验不匹配，已中止安装")
+            }
+        }
+    } finally {
+        conn.disconnect()
+    }
+    outFile
+}
+
+private fun installApkFile(ctx: Context, apkFile: File) {
+    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", apkFile)
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, "application/vnd.android.package-archive")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    ctx.startActivity(intent)
 }

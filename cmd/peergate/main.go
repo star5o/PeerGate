@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 	"github.com/star5o/peergate/pkg/localapi"
 	"github.com/star5o/peergate/pkg/protocol"
 	"github.com/star5o/peergate/pkg/service"
+	"github.com/star5o/peergate/pkg/updater"
 )
 
 const defaultLocalAPI = "http://127.0.0.1:31090"
@@ -59,6 +61,10 @@ func main() {
 		cmdService(args)
 	case "ui":
 		cmdUI(args)
+	case "check-update":
+		cmdUpdate(append([]string{"--check"}, args...))
+	case "update", "upgrade":
+		cmdUpdate(args)
 	case "version", "-v", "--version":
 		fmt.Printf("peergate v%s (%s/%s)\n", engine.Version, runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "--help":
@@ -86,6 +92,8 @@ Usage:
   peergate mode <auto|direct|relay|fallback> Switch path mode immediately
   peergate probe                   Trigger immediate direct LAN probe
   peergate ui                      Open local web UI in browser
+  peergate check-update            Check GitHub Releases for newer version
+  peergate update [--check]        Verify SHA-256 and self-update CLI/daemon (restarts service)
   peergate version                 Print version`)
 }
 
@@ -493,6 +501,85 @@ func cmdUI(args []string) {
 		os.Exit(1)
 	}
 	openBrowser(*apiAddr)
+}
+
+func cmdUpdate(args []string) {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	checkOnly := fs.Bool("check", false, "Only check for updates without installing")
+	force := fs.Bool("force", false, "Reinstall even if already on the latest version")
+	asJSON := fs.Bool("json", false, "Output update check info as JSON")
+	apiAddr := fs.String("api", envOr("PEERGATE_LOCAL_API", defaultLocalAPI), "Local daemon API URL")
+	_ = fs.Parse(args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	info, err := updater.Check(ctx, engine.Version, "cli", true)
+	if err != nil {
+		log.Fatalf("update check failed: %v", err)
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(info, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+
+	if !info.UpdateAvailable && !*force {
+		fmt.Printf("PeerGate v%s is already up to date (latest: v%s).\n", info.CurrentVersion, info.LatestVersion)
+		return
+	}
+	fmt.Printf("PeerGate update available: v%s -> v%s\n", info.CurrentVersion, info.LatestVersion)
+	fmt.Printf("Release page: %s\n", info.ReleaseURL)
+	if *checkOnly {
+		return
+	}
+	if info.InDocker {
+		fmt.Println("Running inside Docker container — upgrade with:\n  docker compose pull && docker compose up -d")
+		return
+	}
+	if runtime.GOOS == "windows" {
+		fmt.Printf("On Windows, download and run PeerGate-Setup-x64.exe from %s\n", info.ReleaseURL)
+		return
+	}
+	if info.AssetURL == "" {
+		log.Fatalf("no release binary found for %s/%s at %s", runtime.GOOS, runtime.GOARCH, info.ReleaseURL)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		log.Fatalf("resolve executable path: %v", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	if runtime.GOOS == "darwin" && strings.Contains(exe, ".app/Contents/MacOS/") {
+		fmt.Println("PeerGate CLI is bundled inside PeerGate.app — open PeerGate Desktop and click 「检查更新」 to auto-update both the app and background service.")
+		return
+	}
+
+	tmpDir, err := os.MkdirTemp("", "peergate-update-*")
+	if err != nil {
+		log.Fatalf("create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	dlPath := filepath.Join(tmpDir, info.AssetName)
+
+	fmt.Printf("Downloading %s (verifying SHA-256)...\n", info.AssetName)
+	if err := updater.DownloadVerified(ctx, info, dlPath); err != nil {
+		log.Fatalf("download failed: %v", err)
+	}
+	if err := updater.ReplaceExecutable(dlPath, exe); err != nil {
+		log.Fatalf("replace %s failed (try with sudo): %v", exe, err)
+	}
+	fmt.Printf("Updated %s to v%s.\n", exe, info.LatestVersion)
+
+	if daemonAlive(*apiAddr) {
+		if _, err := postLocal(*apiAddr+"/api/restart", nil); err == nil {
+			fmt.Println("Requested running PeerGate daemon to gracefully restart into the new version.")
+		} else {
+			fmt.Printf("Note: restart the background service manually (`sudo peergate service start`): %v\n", err)
+		}
+	}
 }
 
 func printPeersTable(peers []engine.PeerStatusView) {

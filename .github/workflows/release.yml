@@ -118,7 +118,7 @@ jobs:
             powershell.exe -NoProfile -Command "Expand-Archive -Path '..\wintun.zip' -DestinationPath '..\wintun-ext' -Force"
             cp ../wintun-ext/wintun/bin/amd64/wintun.dll ../dist-desktop/win-stage/wintun.dll
             # Portable zip (desktop + cli + wintun)
-            powershell.exe -NoProfile -Command "Compress-Archive -Path '..\dist-desktop\win-stage\peergate-desktop.exe','..\dist-desktop\win-stage\peergate.exe','..\dist-desktop\win-stage\wintun.dll' -DestinationPath '..\dist-desktop\peergate-desktop-windows-amd64.zip' -Force"
+            powershell.exe -NoProfile -Command "Compress-Archive -Path '..\dist-desktop\win-stage\peergate-desktop.exe','..\dist-desktop\win-stage\peergate.exe','..\dist-desktop\win-stage\wintun.dll' -DestinationPath '..\dist-desktop\PeerGate-Portable-windows-amd64.zip' -Force"
             # One-click Inno Setup installer (PeerGate-Setup-x64.exe)
             ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
             if [[ ! -x "$ISCC" ]]; then
@@ -185,7 +185,14 @@ jobs:
           PEERGATE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           PEERGATE_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
-          gradle -p android assembleRelease --no-daemon
+          RAW_TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          APP_VER="${RAW_TAG#v}"
+          if [[ ! "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            APP_VER="0.2.5"
+          fi
+          IFS='.' read -r MAJ MIN PAT <<< "${APP_VER%%-*}"
+          VER_CODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
+          PEERGATE_VERSION_NAME="${APP_VER}" PEERGATE_VERSION_CODE="${VER_CODE}" gradle -p android assembleRelease --no-daemon
           mkdir -p dist-android
           cp android/app/build/outputs/apk/release/*.apk dist-android/PeerGate-android-release.apk
       - uses: actions/upload-artifact@v4
@@ -219,4 +226,17 @@ jobs:
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           generate_release_notes: true
+          body: |
+            ### Downloads
+            | Platform | Recommended Package | Notes |
+            | :--- | :--- | :--- |
+            | **Windows (Installer)** | `PeerGate-Setup-x64.exe` | One-click installer (Desktop + CLI + Wintun + Windows Service + auto-update) |
+            | **Windows (Portable)** | `PeerGate-Portable-windows-amd64.zip` | Extract & run without installation |
+            | **macOS (Apple Silicon)** | `PeerGate-darwin-arm64.dmg` | Drag `PeerGate.app` to Applications (silent background service sync & auto-update) |
+            | **Android** | `PeerGate-android-release.apk` | Native Android VPN client with QR scan & in-app update |
+            | **Linux Desktop** | `peergate-desktop-linux-amd64` | Standalone desktop app |
+            | **Linux / macOS CLI** | `peergate-cli-<os>-<arch>` | Pure CLI + `peergate service install` + `peergate update` |
+            | **Server / Relay / Docker** | `peergate-server-*` / `peergate-relay-*` | Also published at `ghcr.io/star5o/peergate:latest` |
+
+            All downloads are verified against `SHA256SUMS.txt`.
           files: release-files/*
