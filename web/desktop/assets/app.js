@@ -1,0 +1,205 @@
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const views = { overview: '概览', peers: '节点', flows: '连接审计', routing: '选路与中继', join: '入网绑定' };
+  let lastStatus = null;
+
+  // Theme toggle
+  const savedTheme = localStorage.getItem('pg_desktop_theme');
+  if (savedTheme) document.documentElement.setAttribute('data-theme', savedTheme);
+  $('themeBtn').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('pg_desktop_theme', next);
+  });
+
+  // Navigation
+  document.querySelectorAll('#nav button[data-view]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const v = btn.dataset.view;
+      document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('on', b === btn));
+      document.querySelectorAll('.view').forEach((s) => s.classList.toggle('on', s.id === 'view-' + v));
+      $('topTitle').textContent = views[v] || v;
+    });
+  });
+
+  function showToast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function copyText(text) {
+    if (!text || text === '—') return;
+    navigator.clipboard?.writeText(text).then(() => showToast('已复制 ' + text)).catch(() => showToast(text));
+  }
+
+  function fmtBytes(b) {
+    if (!b) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0, v = b;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (i === 0 ? v : v.toFixed(1)) + ' ' + units[i];
+  }
+
+  function pathBadge(pt) {
+    switch (pt) {
+      case 'direct': return '<span class="pill green">校园直连</span>';
+      case 'campus-relay': return '<span class="pill green">校园中转</span>';
+      case 'bj-udp': return '<span class="pill accent">北京 UDP</span>';
+      case 'bj-wss': return '<span class="pill amber">北京 WSS</span>';
+      case 'hk-wss': return '<span class="pill amber">香港 WSS</span>';
+      default: return '<span class="pill">待机</span>';
+    }
+  }
+
+  async function api(path, method = 'GET', body = null) {
+    const opts = { method, headers: {} };
+    if (body) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function renderPeerRow(p) {
+    const dotCls = p.online ? 'ok' : '';
+    const rtt = p.rtt_ms > 0 ? p.rtt_ms.toFixed(1) + ' ms' : '—';
+    const ports = p.allowed_ports ? ('端口: ' + p.allowed_ports) : '仅入站';
+    return `<div class="peer-row">
+      <div class="peer-name"><span class="dot ${dotCls}"></span><span>${esc(p.name)}</span><span class="card-sub">${esc(p.os || p.role)}</span></div>
+      <div class="mono" style="cursor:pointer" data-copy="${esc(p.overlay_ip)}" title="点击复制 IP">${esc(p.overlay_ip)}</div>
+      <div>${pathBadge(p.path_type)} <span class="card-sub" style="margin-left:4px">${rtt}</span></div>
+      <div class="card-sub">${esc(ports)}</div>
+      <button class="btn" data-copy="${esc(p.overlay_ip)}">复制 IP</button>
+    </div>`;
+  }
+
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function render(st) {
+    lastStatus = st;
+    const dot = $('sideDot');
+    dot.className = 'dot ' + (st.running ? (st.control_online ? 'ok' : 'warn') : (st.last_error ? 'err' : ''));
+    $('sideStatus').textContent = st.running ? (st.control_online ? '已连接' : '离线缓存运行') : '已断开';
+
+    const tbtn = $('toggleBtn');
+    if (st.running) {
+      tbtn.textContent = '断开';
+      tbtn.className = 'btn danger';
+    } else {
+      tbtn.textContent = '连接';
+      tbtn.className = 'btn primary';
+    }
+
+    document.querySelectorAll('#modeSeg button').forEach((b) => {
+      b.classList.toggle('on', b.dataset.mode === (st.mode || 'auto'));
+    });
+
+    $('netLabel').textContent = st.joined ? `${st.network_name || 'PeerGate'} · ${st.node_name || ''}` : '未加入网络，请在左侧「入网绑定」输入邀请码';
+    $('heroIP').textContent = st.overlay_ip || '—';
+    $('cidrPill').textContent = 'CIDR: ' + (st.network_cidr || '—');
+    $('pathPill').innerHTML = st.running ? pathBadge(st.primary_path) : '已停止';
+    $('ctrlStatus').textContent = st.control_online ? '控制面在线 · ' + st.server_url : (st.last_error || ('控制面离线 · ' + (st.server_url || '')));
+    $('nodeNameLabel').textContent = st.role ? ('角色: ' + st.role) : '';
+
+    const peers = st.peers || [];
+    const flows = st.active_flows || [];
+    $('peerCount').textContent = peers.length;
+    $('flowCount').textContent = flows.length;
+    $('statPeers').textContent = `${peers.filter((p) => p.online).length} / ${peers.length}`;
+    $('statRTT').textContent = st.avg_rtt_ms > 0 ? st.avg_rtt_ms.toFixed(1) + ' ms' : '—';
+    $('statTx').textContent = fmtBytes(st.tx_bytes);
+    $('statRx').textContent = fmtBytes(st.rx_bytes);
+
+    const peerHtml = peers.length ? peers.map(renderPeerRow).join('') : '<div class="empty">暂无已授权节点</div>';
+    $('overviewPeers').innerHTML = peerHtml;
+    $('allPeers').innerHTML = peerHtml;
+
+    $('flowsBody').innerHTML = flows.length
+      ? flows.map((f) => `<tr>
+          <td>${f.action === 'blocked' ? '<span class="pill red">拦截</span>' : (f.active ? '<span class="pill green">活跃</span>' : '<span class="pill">结束</span>')}</td>
+          <td>${esc(f.src_name)} <span class="mono card-sub">${esc(f.src_ip)}</span></td>
+          <td>${esc(f.dst_name)} <span class="mono">${esc(f.dst_ip)}:${f.dst_port}</span></td>
+          <td class="mono">${esc(f.protocol)}</td>
+          <td>${pathBadge(f.path_type)}</td>
+          <td>${esc(f.rule_name)}</td>
+          <td class="mono">${fmtBytes(f.bytes_tx)} / ${fmtBytes(f.bytes_rx)}</td>
+        </tr>`).join('')
+      : '<tr><td colspan="7" class="empty">暂无连接记录</td></tr>';
+
+    const relays = st.relays || [];
+    $('relaysBody').innerHTML = relays.length
+      ? relays.map((r) => `<tr>
+          <td><b>${esc(r.name)}</b></td>
+          <td><span class="pill">${esc(r.region)}</span></td>
+          <td class="mono">P${r.priority}</td>
+          <td class="mono">${esc(r.udp_addr || '—')}</td>
+          <td class="mono">${esc(r.wss_url || '—')}</td>
+          <td class="mono">${r.cert_sha256 ? esc(r.cert_sha256.slice(0, 12)) + '…' : 'CA'}</td>
+        </tr>`).join('')
+      : '<tr><td colspan="6" class="empty">未配置中继</td></tr>';
+
+    $('localEps').textContent = (st.direct_endpoints && st.direct_endpoints.length)
+      ? st.direct_endpoints.join('  ·  ')
+      : '未监听或未获取到局域网地址';
+  }
+
+  document.addEventListener('click', (e) => {
+    const cp = e.target.closest('[data-copy]');
+    if (cp) copyText(cp.dataset.copy);
+  });
+  $('heroIP').addEventListener('click', () => copyText($('heroIP').textContent));
+
+  $('toggleBtn').addEventListener('click', async () => {
+    try {
+      const st = await api(lastStatus?.running ? '/api/down' : '/api/up', 'POST');
+      render(st);
+      showToast(st.running ? '隧道已启动' : '隧道已断开');
+    } catch (err) { showToast(err.message); }
+  });
+
+  $('probeBtn').addEventListener('click', async () => {
+    try { await api('/api/probe', 'POST'); showToast('已触发校园/局域网直连探测'); }
+    catch (err) { showToast(err.message); }
+  });
+
+  document.querySelectorAll('#modeSeg button').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        const st = await api('/api/mode', 'POST', { mode: btn.dataset.mode });
+        render(st);
+        showToast('已切换模式：' + btn.textContent);
+      } catch (err) { showToast(err.message); }
+    });
+  });
+
+  $('joinForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/api/join', 'POST', {
+        server_url: $('joinServer').value.trim(),
+        code: $('joinCode').value.trim(),
+        name: $('joinName').value.trim(),
+        preferred_ip: $('joinIP').value.trim(),
+        auto_start: true,
+      });
+      if (res.status) render(res.status);
+      showToast(res.start_error ? ('已入网，启动隧道提示: ' + res.start_error) : '入网成功并已连接');
+      document.querySelector('#nav button[data-view="overview"]').click();
+    } catch (err) { showToast('入网失败: ' + err.message); }
+  });
+
+  async function poll() {
+    try { render(await api('/api/status')); } catch (_) {}
+  }
+  poll();
+  setInterval(poll, 2500);
+})();

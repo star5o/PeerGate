@@ -1,0 +1,39 @@
+# Binaries & build outputs
+/dist/
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.aar
+*.apk
+
+# Local data & secrets
+*.db
+*.db-shm
+*.db-wal
+*.key
+*.pem
+*.jks
+*.keystore
+.env
+.env.local
+
+# Node / Web
+node_modules/
+web/console/dist/*
+!web/console/dist/.gitkeep
+web/console/ui/node_modules/
+web/console/ui/dist/
+
+# Android
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+android/app/libs/*.aar
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/

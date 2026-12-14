@@ -1,0 +1,15 @@
+[Unit]
+Description=PeerGate Stateless L4 Relay (UDP + TLS-WSS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/peergate-relay/relay.env
+ExecStart=/usr/local/bin/peergate-relay
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

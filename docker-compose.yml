@@ -1,0 +1,15 @@
+services:
+  peergate-server:
+    build: .
+    container_name: peergate-server
+    restart: unless-stopped
+    # Strictly bind loopback only; expose via reverse proxy (1Panel/Nginx/Caddy) with WebSocket enabled
+    ports:
+      - "127.0.0.1:31080:31080"
+    environment:
+      - PEERGATE_LISTEN=0.0.0.0:31080
+      - PEERGATE_DATA=/data
+      - PEERGATE_PUBLIC_URL=${PEERGATE_PUBLIC_URL:-https://pg.example.com}
+      - PEERGATE_DEFAULT_CIDR=${PEERGATE_DEFAULT_CIDR:-10.8.0.0/24}
+    volumes:
+      - ./data:/data

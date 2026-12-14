@@ -1,0 +1,187 @@
+name: Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: false
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/console/ui/package-lock.json
+      - name: Build WorkBuddy Web Console
+        working-directory: web/console/ui
+        run: npm ci && npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-console-dist
+          path: web/console/dist
+
+  build-core-binaries:
+    needs: build-web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-console-dist
+          path: web/console/dist
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build peergate-server, peergate-relay & peergate CLI
+        run: |
+          mkdir -p dist
+          # Server & Relay (Linux amd64/arm64)
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w" -o dist/peergate-server-linux-$arch ./cmd/peergate-server
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w" -o dist/peergate-relay-linux-$arch ./cmd/peergate-relay
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w" -o dist/peergate-cli-linux-$arch ./cmd/peergate
+          done
+          # macOS CLI (arm64 / amd64)
+          for arch in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -trimpath -ldflags="-s -w" -o dist/peergate-cli-darwin-$arch ./cmd/peergate
+          done
+          # Windows CLI + official WHQL-signed wintun.dll
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/peergate.exe ./cmd/peergate
+          curl -fsSL https://www.wintun.net/builds/wintun-0.14.1.zip -o /tmp/wintun.zip
+          unzip -o /tmp/wintun.zip wintun/bin/amd64/wintun.dll -d /tmp/wintun-ext
+          cp /tmp/wintun-ext/wintun/bin/amd64/wintun.dll dist/wintun.dll
+          (cd dist && zip -q peergate-cli-windows-amd64.zip peergate.exe wintun.dll && rm -f peergate.exe wintun.dll)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-binaries
+          path: dist/*
+
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: darwin-arm64
+          - os: windows-latest
+            target: windows-amd64
+          - os: ubuntu-latest
+            target: linux-amd64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install Linux WebKit & AppIndicator deps
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev pkg-config
+      - name: Build Magpie-style Wails Desktop App
+        working-directory: desktop
+        shell: bash
+        run: |
+          mkdir -p ../dist-desktop
+          go mod tidy
+          if [[ "${{ matrix.target }}" == windows-* ]]; then
+            go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../dist-desktop/peergate-desktop.exe .
+            curl -fsSL https://www.wintun.net/builds/wintun-0.14.1.zip -o /tmp/wintun.zip
+            unzip -o /tmp/wintun.zip wintun/bin/amd64/wintun.dll -d /tmp/wintun-ext
+            cp /tmp/wintun-ext/wintun/bin/amd64/wintun.dll ../dist-desktop/wintun.dll
+            (cd ../dist-desktop && zip -q peergate-desktop-windows-amd64.zip peergate-desktop.exe wintun.dll && rm -f peergate-desktop.exe wintun.dll)
+          elif [[ "${{ matrix.target }}" == darwin-* ]]; then
+            go build -trimpath -ldflags="-s -w" -o ../dist-desktop/peergate-desktop-darwin-arm64 .
+          else
+            go build -trimpath -ldflags="-s -w" -o ../dist-desktop/peergate-desktop-linux-amd64 .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist-desktop/*
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Install Android NDK & gomobile
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          GOPATH_BIN="$(go env GOPATH)/bin"
+          echo "${GOPATH_BIN}" >> "$GITHUB_PATH"
+          export PATH="${GOPATH_BIN}:${PATH}"
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          go get golang.org/x/mobile/bind
+          gomobile init
+      - name: Build Go core AAR via gomobile
+        run: |
+          mkdir -p android/app/libs
+          gomobile bind -v -target=android/arm64,android/amd64 -androidapi 24 -o android/app/libs/peergate-core.aar ./pkg/mobile
+      - name: Prepare release signing keystore (optional secret)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/peergate.keystore
+            echo "PEERGATE_KEYSTORE_PATH=/tmp/peergate.keystore" >> "$GITHUB_ENV"
+          fi
+      - name: Build PeerGate Android APK
+        env:
+          PEERGATE_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          PEERGATE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          PEERGATE_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          gradle -p android assembleRelease --no-daemon
+          mkdir -p dist-android
+          cp android/app/build/outputs/apk/release/*.apk dist-android/PeerGate-android-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist-android/*.apk
+
+  publish-release:
+    needs: [build-core-binaries, build-desktop, build-android]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-files
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-files/*

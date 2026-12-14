@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PeerGate</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3 4 7v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V7l-8-4Z"/>
+          <path d="M9 12h6M12 9v6"/>
+        </svg>
+        <span>PeerGate</span>
+        <span class="brand-sub">v0.1</span>
+      </div>
+
+      <nav class="nav" id="nav">
+        <span class="nav-gl">网络</span>
+        <button data-view="overview" class="on">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.5"/><rect x="11" y="11" width="6" height="6" rx="1.5"/></svg>
+          <span>概览</span>
+        </button>
+        <button data-view="peers">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="5" r="2.5"/><circle cx="4.5" cy="14.5" r="2.5"/><circle cx="15.5" cy="14.5" r="2.5"/><path d="M8.5 7.2 5.8 12.2M11.5 7.2l2.7 5M7 14.5h6"/></svg>
+          <span>节点</span>
+          <span class="badge-cnt" id="peerCount">0</span>
+        </button>
+        <button data-view="flows">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 6h14M13 3l4 3-4 3M17 14H3M7 11l-4 3 4 3"/></svg>
+          <span>连接审计</span>
+          <span class="badge-cnt" id="flowCount">0</span>
+        </button>
+
+        <span class="nav-gl">路由与中转</span>
+        <button data-view="routing">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7"/><path d="M10 3v14M3 10h14"/></svg>
+          <span>选路与中继</span>
+        </button>
+
+        <span class="nav-gl">系统</span>
+        <button data-view="join">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 4h4v12h-4M8 14l4-4-4-4M12 10H3"/></svg>
+          <span>入网绑定</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="status-mini">
+          <span class="dot" id="sideDot"></span>
+          <span id="sideStatus">未连接</span>
+        </div>
+        <button class="btn icon-only" id="themeBtn" title="切换明暗主题">◐</button>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="topbar-title" id="topTitle">概览</div>
+        <div class="topbar-actions">
+          <div class="seg-ctrl" id="modeSeg" title="选路模式">
+            <button data-mode="auto" class="on">自动</button>
+            <button data-mode="direct">仅直连</button>
+            <button data-mode="bj">北京</button>
+            <button data-mode="hk">香港</button>
+          </div>
+          <button class="btn" id="probeBtn" title="立即探测局域网直连">探测直连</button>
+          <button class="btn primary" id="toggleBtn">连接</button>
+        </div>
+      </header>
+
+      <div class="content">
+        <section class="view on" id="view-overview">
+          <div class="card hero">
+            <div class="hero-left">
+              <div class="card-sub" id="netLabel">未加入任何 PeerGate 网络</div>
+              <div class="hero-ip" id="heroIP" title="点击复制本机虚拟 IP">—</div>
+              <div class="hero-meta">
+                <span class="pill" id="pathPill">离线</span>
+                <span class="pill" id="cidrPill">CIDR: —</span>
+                <span id="ctrlStatus" class="card-sub">控制面: —</span>
+              </div>
+            </div>
+            <div><span class="card-sub" id="nodeNameLabel"></span></div>
+          </div>
+
+          <div class="stats-grid">
+            <div class="stat-box"><div class="stat-label">可访问节点</div><div class="stat-val" id="statPeers">0</div></div>
+            <div class="stat-box"><div class="stat-label">平均延迟</div><div class="stat-val" id="statRTT">—</div></div>
+            <div class="stat-box"><div class="stat-label">累计发送</div><div class="stat-val" id="statTx">0 B</div></div>
+            <div class="stat-box"><div class="stat-label">累计接收</div><div class="stat-val" id="statRx">0 B</div></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">快捷访问节点</div>
+                <div class="card-sub">仅注入虚拟网段路由，绝不接管 DNS 与默认路由（与 Clash TUN 零冲突）</div>
+              </div>
+            </div>
+            <div class="peer-list" id="overviewPeers">
+              <div class="empty">暂无授权节点，请先前往「入网绑定」输入邀请码</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="view-peers">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">已授权对等节点</div>
+                <div class="card-sub">最小权限下发：仅显示 ACL 允许与本机互通的机器，点击 IP 一键复制</div>
+              </div>
+            </div>
+            <div class="peer-list" id="allPeers"></div>
+          </div>
+        </section>
+
+        <section class="view" id="view-flows">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">本机实时连接与拦截审计</div>
+                <div class="card-sub">基于进程内有状态 ACL，无需修改宿主机防火墙，记录同步至香港控制面</div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>状态</th><th>源节点</th><th>目标节点:端口</th><th>协议</th><th>路径</th><th>命中规则</th><th>流量</th></tr></thead>
+                <tbody id="flowsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="view-routing">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">四级自动选路策略</div>
+                <div class="card-sub">自动模式严格遵守：P0 校园/局域网直连 → P1 校园中转 → P2 北京 UDP → P3 北京 WSS → P4 香港 WSS</div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>中继名称</th><th>区域</th><th>优先级</th><th>UDP 地址</th><th>WSS 地址</th><th>证书固定</th></tr></thead>
+                <tbody id="relaysBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title" style="margin-bottom:6px">本机上报直连地址</div>
+            <div class="card-sub" id="localEps">—</div>
+          </div>
+        </section>
+
+        <section class="view" id="view-join">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">输入邀请码加入 PeerGate 网络</div>
+                <div class="card-sub">密钥完全在本机生成，私钥不上传；同一套状态文件也可直接用 <code>peergate</code> CLI 控制</div>
+              </div>
+            </div>
+            <form class="form-grid" id="joinForm">
+              <div class="field"><label>控制面地址</label><input id="joinServer" placeholder="https://pg.example.com" required /></div>
+              <div class="field"><label>邀请码（如 PG-XXXX-XXXX）</label><input id="joinCode" placeholder="PG-XXXX-XXXX" required /></div>
+              <div class="field"><label>本机名称（选填，默认主机名）</label><input id="joinName" placeholder="例如：macbook / shidi-win" /></div>
+              <div class="field"><label>期望 IP（选填，留空自动分配）</label><input id="joinIP" placeholder="留空自动在自定义 CIDR 内分配" /></div>
+              <div><button class="btn primary" type="submit">加入并自动连接</button></div>
+            </form>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+  <div class="toast" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

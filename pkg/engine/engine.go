@@ -1,0 +1,898 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/star5o/peergate/pkg/acl"
+	"github.com/star5o/peergate/pkg/protocol"
+	"github.com/star5o/peergate/pkg/transport"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun"
+)
+
+const (
+	Version    = "0.1.0"
+	DefaultMTU = 1280
+)
+
+// PersistedState is stored locally with mode 0600 (never logged or returned with private key).
+type PersistedState struct {
+	ServerURL    string                     `json:"server_url"`
+	NodeID       string                     `json:"node_id"`
+	NodeName     string                     `json:"node_name"`
+	NodeToken    string                     `json:"node_token"`
+	PrivateKey   string                     `json:"private_key"`
+	PublicKey    string                     `json:"public_key"`
+	Mode         string                     `json:"mode"`
+	CachedBundle *protocol.NodeConfigBundle `json:"cached_bundle,omitempty"`
+}
+
+// Options configures an Engine instance.
+type Options struct {
+	StatePath       string
+	InterfaceName   string
+	DirectPort      uint16
+	MTU             int
+	CustomTUN       tun.Device // Optional: injected Android VpnService TUN or in-memory test TUN
+	SkipIfaceConfig bool       // True when CustomTUN manages IP/routes (Android / unit tests)
+	Protector       transport.SocketProtector
+	DisableDirect   bool
+	DisableUDP      bool
+	ProbeInterval   time.Duration
+	HeartbeatPeriod time.Duration
+	Logf            func(format string, args ...any)
+}
+
+// PeerStatusView combines control-plane metadata with live transport telemetry for UI & CLI.
+type PeerStatusView struct {
+	NodeID       string  `json:"node_id"`
+	Name         string  `json:"name"`
+	Username     string  `json:"username"`
+	OverlayIP    string  `json:"overlay_ip"`
+	OS           string  `json:"os"`
+	Role         string  `json:"role"`
+	Online       bool    `json:"online"`
+	AllowedPorts string  `json:"allowed_ports"`
+	PathType     string  `json:"path_type"`
+	Endpoint     string  `json:"endpoint"`
+	RTTMs        float64 `json:"rtt_ms"`
+	TxBytes      uint64  `json:"tx_bytes"`
+	RxBytes      uint64  `json:"rx_bytes"`
+}
+
+// StatusSnapshot is returned by Engine.Status() for CLI, Magpie Desktop UI, and Android UI.
+type StatusSnapshot struct {
+	Running         bool                  `json:"running"`
+	ControlOnline   bool                  `json:"control_online"`
+	Joined          bool                  `json:"joined"`
+	ServerURL       string                `json:"server_url"`
+	NetworkID       string                `json:"network_id"`
+	NetworkName     string                `json:"network_name"`
+	NetworkCIDR     string                `json:"network_cidr"`
+	NodeID          string                `json:"node_id"`
+	NodeName        string                `json:"node_name"`
+	OverlayIP       string                `json:"overlay_ip"`
+	Role            string                `json:"role"`
+	Mode            string                `json:"mode"`
+	PrimaryPath     string                `json:"primary_path"`
+	AvgRTTMs        float64               `json:"avg_rtt_ms"`
+	DirectPort      uint16                `json:"direct_port"`
+	DirectEndpoints []string              `json:"direct_endpoints"`
+	TxBytes         uint64                `json:"tx_bytes"`
+	RxBytes         uint64                `json:"rx_bytes"`
+	ConfigVersion   int64                 `json:"config_version"`
+	LastError       string                `json:"last_error,omitempty"`
+	Peers           []PeerStatusView      `json:"peers"`
+	Relays          []protocol.RelayInfo  `json:"relays"`
+	ActiveFlows     []protocol.FlowEvent  `json:"active_flows"`
+}
+
+// Engine manages a complete PeerGate node lifecycle: WG data plane, multi-transport routing,
+// stateful ACL/audit, control-plane WS sync, and offline resilience cache.
+type Engine struct {
+	opts Options
+
+	mu            sync.RWMutex
+	state         PersistedState
+	running       bool
+	controlOnline bool
+	lastErr       string
+	appliedIP     string
+	appliedCIDR   string
+	ifaceName     string
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wgDev  *device.Device
+	bind   *transport.Bind
+	acl    *acl.Engine
+	tunDev tun.Device
+}
+
+// DefaultStatePath returns ~/.config/peergate/state.json.
+func DefaultStatePath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		dir = "."
+	}
+	return filepath.Join(dir, "peergate", "state.json")
+}
+
+// New creates a new PeerGate Engine and loads persisted state if present.
+func New(opts Options) *Engine {
+	if opts.StatePath == "" {
+		opts.StatePath = DefaultStatePath()
+	}
+	if opts.MTU <= 0 {
+		opts.MTU = DefaultMTU
+	}
+	if opts.DirectPort == 0 && !opts.SkipIfaceConfig {
+		opts.DirectPort = protocol.DefaultDirectUDPPort
+	}
+	if opts.HeartbeatPeriod <= 0 {
+		opts.HeartbeatPeriod = 5 * time.Second
+	}
+	if opts.Logf == nil {
+		opts.Logf = log.Printf
+	}
+	e := &Engine{
+		opts: opts,
+		acl:  acl.NewEngine(),
+	}
+	e.loadState()
+	return e
+}
+
+func (e *Engine) loadState() {
+	b, err := os.ReadFile(e.opts.StatePath)
+	if err != nil {
+		return
+	}
+	var st PersistedState
+	if json.Unmarshal(b, &st) == nil {
+		if st.Mode == "" {
+			st.Mode = protocol.ModeAuto
+		}
+		e.state = st
+	}
+}
+
+func (e *Engine) saveStateLocked() error {
+	if e.opts.StatePath == "" || e.opts.StatePath == ":memory:" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(e.opts.StatePath), 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(e.state, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(e.opts.StatePath, b, 0o600)
+}
+
+// SetCustomTUN allows injecting a platform TUN (such as Android VpnService fd) right before Start().
+func (e *Engine) SetCustomTUN(dev tun.Device, skipIfaceConfig bool) {
+	e.mu.Lock()
+	e.opts.CustomTUN = dev
+	e.opts.SkipIfaceConfig = skipIfaceConfig
+	e.mu.Unlock()
+}
+
+// Join registers this device against the Hong Kong Control Plane using an invite code.
+// The WireGuard private key is generated strictly locally and never transmitted.
+func (e *Engine) Join(ctx context.Context, serverURL, inviteCode, nodeName, preferredIP string) (*protocol.NodeConfigBundle, error) {
+	serverURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	if serverURL == "" {
+		return nil, errors.New("server URL is required")
+	}
+	if strings.TrimSpace(inviteCode) == "" {
+		return nil, errors.New("invite code is required")
+	}
+	if strings.TrimSpace(nodeName) == "" {
+		hn, _ := os.Hostname()
+		nodeName = hn
+		if nodeName == "" {
+			nodeName = runtime.GOOS + "-device"
+		}
+	}
+
+	kp, err := protocol.GenerateKeyPair()
+	if err != nil {
+		return nil, fmt.Errorf("generate keypair: %w", err)
+	}
+
+	reqBody := map[string]string{
+		"code":         strings.TrimSpace(inviteCode),
+		"name":         strings.TrimSpace(nodeName),
+		"pub_key":      kp.PublicKey,
+		"os":           runtime.GOOS,
+		"arch":         runtime.GOARCH,
+		"version":      Version,
+		"preferred_ip": strings.TrimSpace(preferredIP),
+	}
+	rawReq, _ := json.Marshal(reqBody)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, serverURL+"/api/v1/join", bytes.NewReader(rawReq))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode >= 300 {
+		var er struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &er) == nil && er.Error != "" {
+			return nil, errors.New(er.Error)
+		}
+		return nil, fmt.Errorf("join failed (HTTP %d): %s", resp.StatusCode, string(body))
+	}
+
+	var jr struct {
+		NodeID      string                     `json:"node_id"`
+		NodeName    string                     `json:"node_name"`
+		NodeToken   string                     `json:"node_token"`
+		OverlayIP   string                     `json:"overlay_ip"`
+		NetworkCIDR string                     `json:"network_cidr"`
+		Config      *protocol.NodeConfigBundle `json:"config"`
+	}
+	if err := json.Unmarshal(body, &jr); err != nil {
+		return nil, err
+	}
+
+	e.mu.Lock()
+	e.state = PersistedState{
+		ServerURL:    serverURL,
+		NodeID:       jr.NodeID,
+		NodeName:     jr.NodeName,
+		NodeToken:    jr.NodeToken,
+		PrivateKey:   kp.PrivateKey,
+		PublicKey:    kp.PublicKey,
+		Mode:         protocol.ModeAuto,
+		CachedBundle: jr.Config,
+	}
+	err = e.saveStateLocked()
+	e.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return jr.Config, nil
+}
+
+// ConfigureDirect sets credentials directly (useful for admin pre-created nodes or tests).
+func (e *Engine) ConfigureDirect(serverURL, nodeID, nodeName, nodeToken string, kp protocol.KeyPair, initialBundle *protocol.NodeConfigBundle) error {
+	e.mu.Lock()
+	e.state = PersistedState{
+		ServerURL:    strings.TrimRight(strings.TrimSpace(serverURL), "/"),
+		NodeID:       nodeID,
+		NodeName:     nodeName,
+		NodeToken:    nodeToken,
+		PrivateKey:   kp.PrivateKey,
+		PublicKey:    kp.PublicKey,
+		Mode:         protocol.ModeAuto,
+		CachedBundle: initialBundle,
+	}
+	err := e.saveStateLocked()
+	e.mu.Unlock()
+	return err
+}
+
+// CachedBundle returns the last synced NodeConfigBundle (e.g. for Android VpnService.Builder before Start).
+func (e *Engine) CachedBundle() *protocol.NodeConfigBundle {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.state.CachedBundle == nil {
+		return nil
+	}
+	cp := *e.state.CachedBundle
+	return &cp
+}
+
+// FetchConfig pulls the latest bundle over HTTPS before opening the TUN (used by Android VpnService).
+func (e *Engine) FetchConfig(ctx context.Context) (*protocol.NodeConfigBundle, error) {
+	e.mu.RLock()
+	srv := e.state.ServerURL
+	tok := e.state.NodeToken
+	e.mu.RUnlock()
+	if srv == "" || tok == "" {
+		return nil, errors.New("device not joined")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv+"/api/v1/node/config", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("fetch config HTTP %d", resp.StatusCode)
+	}
+	var bundle protocol.NodeConfigBundle
+	if err := json.NewDecoder(resp.Body).Decode(&bundle); err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	e.state.CachedBundle = &bundle
+	_ = e.saveStateLocked()
+	e.mu.Unlock()
+	return &bundle, nil
+}
+
+// Start brings up the WireGuard TUN device, PeerGateBind transport mux, in-process ACL, and control WS.
+func (e *Engine) Start(parentCtx context.Context) error {
+	e.mu.Lock()
+	if e.running {
+		e.mu.Unlock()
+		return nil
+	}
+	if e.state.NodeToken == "" || e.state.PrivateKey == "" {
+		e.mu.Unlock()
+		return errors.New("device has not joined a PeerGate network yet")
+	}
+	localPub, err := protocol.DecodePubKey(e.state.PublicKey)
+	if err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	customTUN := e.opts.CustomTUN
+	mode := e.state.Mode
+	if mode == "" {
+		mode = protocol.ModeAuto
+	}
+	cached := e.state.CachedBundle
+	e.mu.Unlock()
+
+	var rawTUN tun.Device
+	if customTUN != nil {
+		rawTUN = customTUN
+	} else {
+		rawTUN, err = createOSTUN(e.opts.InterfaceName, e.opts.MTU)
+		if err != nil {
+			e.setErr(fmt.Sprintf("create TUN: %v", err))
+			return err
+		}
+	}
+	ifaceName, _ := rawTUN.Name()
+
+	bind := transport.NewBind(localPub, transport.Options{
+		DirectPort:    e.opts.DirectPort,
+		Protector:     e.opts.Protector,
+		DisableDirect: e.opts.DisableDirect,
+		DisableUDP:    e.opts.DisableUDP,
+		ProbeInterval: e.opts.ProbeInterval,
+	})
+	bind.SetMode(mode)
+
+	auditingTUN := NewAuditingTUN(rawTUN, e.acl, bind)
+	wgLogger := device.NewLogger(device.LogLevelError, "[peergate-wg] ")
+	wgDev := device.NewDevice(auditingTUN, bind, wgLogger)
+
+	privHex, err := protocol.KeyBase64ToHex(e.state.PrivateKey)
+	if err != nil {
+		wgDev.Close()
+		return err
+	}
+	initIPC := fmt.Sprintf("private_key=%s\nlisten_port=%d\n", privHex, e.opts.DirectPort)
+	if err := wgDev.IpcSet(initIPC); err != nil {
+		wgDev.Close()
+		return fmt.Errorf("wireguard init IPC: %w", err)
+	}
+	if err := wgDev.Up(); err != nil {
+		wgDev.Close()
+		return fmt.Errorf("wireguard up: %w", err)
+	}
+
+	ctx, cancel := context.WithCancel(parentCtx)
+	e.mu.Lock()
+	e.ctx = ctx
+	e.cancel = cancel
+	e.wgDev = wgDev
+	e.bind = bind
+	e.tunDev = rawTUN
+	e.ifaceName = ifaceName
+	e.running = true
+	e.lastErr = ""
+	e.mu.Unlock()
+
+	// Apply cached bundle immediately for instant offline resilience!
+	if cached != nil {
+		if err := e.applyBundle(cached); err != nil {
+			e.opts.Logf("apply cached bundle warning: %v", err)
+		}
+	}
+
+	go e.controlLoop(ctx)
+	go e.gcLoop(ctx)
+	return nil
+}
+
+// Stop tears down the WireGuard tunnel and control-plane connection cleanly.
+func (e *Engine) Stop() {
+	e.mu.Lock()
+	if !e.running {
+		e.mu.Unlock()
+		return
+	}
+	e.running = false
+	e.controlOnline = false
+	cancel := e.cancel
+	wgDev := e.wgDev
+	e.wgDev = nil
+	e.bind = nil
+	e.tunDev = nil
+	e.appliedIP = ""
+	e.appliedCIDR = ""
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if wgDev != nil {
+		wgDev.Close()
+	}
+}
+
+// SetMode changes path selection mode (auto | direct | bj | hk) and persists it.
+func (e *Engine) SetMode(mode string) error {
+	switch mode {
+	case protocol.ModeAuto, protocol.ModeDirectOnly, protocol.ModeBeijing, protocol.ModeHongKong:
+	default:
+		return fmt.Errorf("invalid mode %q (expected auto|direct|bj|hk)", mode)
+	}
+	e.mu.Lock()
+	e.state.Mode = mode
+	_ = e.saveStateLocked()
+	bind := e.bind
+	e.mu.Unlock()
+	if bind != nil {
+		bind.SetMode(mode)
+	}
+	return nil
+}
+
+// TriggerProbe forces an immediate direct LAN/campus probe cycle.
+func (e *Engine) TriggerProbe() {
+	e.mu.RLock()
+	bind := e.bind
+	e.mu.RUnlock()
+	if bind != nil {
+		bind.TriggerProbe()
+	}
+}
+
+// ACL exposes the in-process ACL & flow audit engine (useful for tests & local inspection).
+func (e *Engine) ACL() *acl.Engine { return e.acl }
+
+// Bind exposes the transport bind (useful for tests).
+func (e *Engine) Bind() *transport.Bind {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.bind
+}
+
+// Status returns a full point-in-time snapshot of the node's state.
+func (e *Engine) Status() StatusSnapshot {
+	e.mu.RLock()
+	st := e.state
+	running := e.running
+	ctrlOnline := e.controlOnline
+	lastErr := e.lastErr
+	bind := e.bind
+	e.mu.RUnlock()
+
+	snap := StatusSnapshot{
+		Running:       running,
+		ControlOnline: ctrlOnline,
+		Joined:        st.NodeToken != "",
+		ServerURL:     st.ServerURL,
+		NodeID:        st.NodeID,
+		NodeName:      st.NodeName,
+		Mode:          st.Mode,
+		PrimaryPath:   protocol.PathNone,
+		LastError:     lastErr,
+		Peers:         []PeerStatusView{},
+		Relays:        []protocol.RelayInfo{},
+		ActiveFlows:   []protocol.FlowEvent{},
+	}
+	if snap.Mode == "" {
+		snap.Mode = protocol.ModeAuto
+	}
+
+	var peerTelemetry map[string]protocol.PeerPathState
+	if bind != nil {
+		snap.DirectPort = bind.DirectPort()
+		var pStates []protocol.PeerPathState
+		pStates, snap.PrimaryPath, snap.AvgRTTMs, snap.TxBytes, snap.RxBytes = bind.SnapshotPeerStates()
+		peerTelemetry = make(map[string]protocol.PeerPathState, len(pStates))
+		for _, ps := range pStates {
+			peerTelemetry[ps.PeerNodeID] = ps
+		}
+		if st.CachedBundle != nil {
+			snap.DirectEndpoints = discoverDirectEndpoints(snap.DirectPort, st.CachedBundle.NetworkCIDR)
+		}
+	}
+
+	if st.CachedBundle != nil {
+		b := st.CachedBundle
+		snap.NetworkID = b.NetworkID
+		snap.NetworkName = b.NetworkName
+		snap.NetworkCIDR = b.NetworkCIDR
+		snap.OverlayIP = b.OverlayIP
+		snap.Role = b.Role
+		snap.ConfigVersion = b.ConfigVersion
+		snap.Relays = b.Relays
+
+		for _, p := range b.Peers {
+			pv := PeerStatusView{
+				NodeID:       p.NodeID,
+				Name:         p.Name,
+				Username:     p.Username,
+				OverlayIP:    p.OverlayIP,
+				OS:           p.OS,
+				Role:         p.Role,
+				Online:       p.Online,
+				AllowedPorts: p.AllowedPorts,
+				PathType:     protocol.PathNone,
+			}
+			if pt, ok := peerTelemetry[p.NodeID]; ok {
+				pv.PathType = pt.PathType
+				pv.Endpoint = pt.Endpoint
+				pv.RTTMs = pt.RTTMs
+				pv.TxBytes = pt.TxBytes
+				pv.RxBytes = pt.RxBytes
+			}
+			snap.Peers = append(snap.Peers, pv)
+		}
+	}
+
+	if e.acl != nil {
+		snap.ActiveFlows = e.acl.SnapshotFlows(false)
+	}
+	return snap
+}
+
+func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
+	e.mu.Lock()
+	e.state.CachedBundle = b
+	e.state.NodeName = b.NodeName
+	_ = e.saveStateLocked()
+	wgDev := e.wgDev
+	bind := e.bind
+	ifaceName := e.ifaceName
+	skipCfg := e.opts.SkipIfaceConfig
+	prevIP := e.appliedIP
+	prevCIDR := e.appliedCIDR
+	e.mu.Unlock()
+
+	if !skipCfg && ifaceName != "" && (b.OverlayIP != prevIP || b.NetworkCIDR != prevCIDR) {
+		if err := configureInterface(ifaceName, b.OverlayIP, b.NetworkCIDR, e.opts.MTU); err != nil {
+			e.setErr(err.Error())
+			return err
+		}
+		e.mu.Lock()
+		e.appliedIP = b.OverlayIP
+		e.appliedCIDR = b.NetworkCIDR
+		e.mu.Unlock()
+	}
+
+	// Update in-process stateful ACL immediately (evicting revoked active flows in <1ms!).
+	if e.acl != nil {
+		killed := e.acl.UpdatePolicy(b.NodeID, b.NodeName, b.OverlayIP, b.DefaultAction, b.InboundRules, b.Peers)
+		if killed > 0 {
+			e.opts.Logf("ACL hot-reload evicted %d active flow(s)", killed)
+		}
+	}
+
+	// Update multi-transport peer endpoints, relays, and ticket.
+	if bind != nil {
+		bind.ApplyConfig(b.Peers, b.Relays, b.RelayTicket)
+	}
+
+	// Sync WireGuard UAPI peers cleanly (least-privilege: ONLY peers in bundle!).
+	if wgDev != nil {
+		var sb strings.Builder
+		sb.WriteString("replace_peers=true\n")
+		for _, p := range b.Peers {
+			pubHex, err := protocol.KeyBase64ToHex(p.PubKey)
+			if err != nil {
+				continue
+			}
+			sb.WriteString("public_key=" + pubHex + "\n")
+			sb.WriteString("endpoint=pg:" + pubHex + "\n")
+			sb.WriteString("allowed_ip=" + p.OverlayIP + "/32\n")
+			sb.WriteString("persistent_keepalive_interval=25\n")
+		}
+		if err := wgDev.IpcSet(sb.String()); err != nil {
+			return fmt.Errorf("wireguard peer sync: %w", err)
+		}
+	}
+	return nil
+}
+
+func (e *Engine) controlLoop(ctx context.Context) {
+	backoff := 1 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		kicked, err := e.runControlSession(ctx)
+		e.mu.Lock()
+		e.controlOnline = false
+		if err != nil && ctx.Err() == nil {
+			e.lastErr = err.Error()
+		}
+		e.mu.Unlock()
+
+		if kicked {
+			e.opts.Logf("kicked by control plane; stopping tunnel")
+			go e.Stop()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+			if backoff < 15*time.Second {
+				backoff *= 2
+			}
+		}
+	}
+}
+
+func (e *Engine) runControlSession(ctx context.Context) (kicked bool, err error) {
+	e.mu.RLock()
+	srvURL := e.state.ServerURL
+	tok := e.state.NodeToken
+	e.mu.RUnlock()
+
+	wsURL, err := buildControlWSURL(srvURL, tok)
+	if err != nil {
+		return false, err
+	}
+
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	if e.opts.Protector != nil {
+		prot := e.opts.Protector
+		nd := &net.Dialer{
+			Timeout: 10 * time.Second,
+			Control: func(network, address string, c syscall.RawConn) error {
+				_ = c.Control(func(fd uintptr) { prot.Protect(int(fd)) })
+				return nil
+			},
+		}
+		dialer.NetDialContext = nd.DialContext
+	}
+
+	ws, _, err := dialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return false, err
+	}
+	defer ws.Close()
+
+	e.mu.Lock()
+	e.controlOnline = true
+	e.lastErr = ""
+	e.mu.Unlock()
+
+	var writeMu sync.Mutex
+	sendJSON := func(v any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = ws.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		return ws.WriteJSON(v)
+	}
+
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		e.sendTelemetry(sendJSON)
+		ticker := time.NewTicker(e.opts.HeartbeatPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = ws.Close()
+				return
+			case <-ticker.C:
+				if err := e.sendTelemetry(sendJSON); err != nil {
+					_ = ws.Close()
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		_, data, err := ws.ReadMessage()
+		if err != nil {
+			<-hbDone
+			return false, err
+		}
+		var env struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) != nil {
+			continue
+		}
+		switch env.Type {
+		case "config_push":
+			var bundle protocol.NodeConfigBundle
+			if json.Unmarshal(env.Payload, &bundle) == nil {
+				if err := e.applyBundle(&bundle); err != nil {
+					e.opts.Logf("apply config_push error: %v", err)
+				}
+			}
+		case "kick":
+			var kr struct {
+				Reason string `json:"reason"`
+			}
+			_ = json.Unmarshal(env.Payload, &kr)
+			e.setErr("kicked: " + kr.Reason)
+			<-hbDone
+			return true, errors.New("kicked: " + kr.Reason)
+		}
+	}
+}
+
+func (e *Engine) sendTelemetry(sendJSON func(any) error) error {
+	e.mu.RLock()
+	bind := e.bind
+	mode := e.state.Mode
+	var overlayCIDR string
+	if e.state.CachedBundle != nil {
+		overlayCIDR = e.state.CachedBundle.NetworkCIDR
+	}
+	e.mu.RUnlock()
+
+	hb := protocol.NodeHeartbeat{
+		OS:      runtime.GOOS,
+		Arch:    runtime.GOARCH,
+		Version: Version,
+		Mode:    mode,
+	}
+	if bind != nil {
+		hb.DirectEndpoints = discoverDirectEndpoints(bind.DirectPort(), overlayCIDR)
+		hb.PeerStates, hb.PrimaryPath, hb.AvgRTTMs, hb.TxBytes, hb.RxBytes = bind.SnapshotPeerStates()
+	}
+	if err := sendJSON(protocol.WSMessage{Type: "heartbeat", Payload: hb}); err != nil {
+		return err
+	}
+
+	if e.acl != nil {
+		flows := e.acl.SnapshotFlows(true)
+		if len(flows) > 0 {
+			if err := sendJSON(protocol.WSMessage{Type: "flow_report", Payload: flows}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Engine) gcLoop(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if e.acl != nil {
+				e.acl.GC(90 * time.Second)
+			}
+		}
+	}
+}
+
+func (e *Engine) setErr(msg string) {
+	e.mu.Lock()
+	e.lastErr = msg
+	e.mu.Unlock()
+}
+
+func buildControlWSURL(serverURL, token string) (string, error) {
+	u, err := url.Parse(serverURL)
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/ws/node"
+	q := u.Query()
+	q.Set("token", token)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// discoverDirectEndpoints enumerates non-loopback, non-overlay, non-Docker IPv4 LAN/campus addresses.
+func discoverDirectEndpoints(port uint16, overlayCIDR string) []string {
+	if port == 0 {
+		return nil
+	}
+	var overlayPrefix netip.Prefix
+	if overlayCIDR != "" {
+		overlayPrefix, _ = netip.ParsePrefix(overlayCIDR)
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var eps []string
+	seen := map[string]struct{}{}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		lname := strings.ToLower(ifc.Name)
+		if strings.HasPrefix(lname, "utun") || strings.HasPrefix(lname, "pg") ||
+			strings.HasPrefix(lname, "wg") || strings.HasPrefix(lname, "docker") ||
+			strings.HasPrefix(lname, "br-") || strings.HasPrefix(lname, "veth") ||
+			strings.HasPrefix(lname, "virbr") || strings.HasPrefix(lname, "tailscale") {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(v4)
+			if !ok {
+				continue
+			}
+			if overlayPrefix.IsValid() && overlayPrefix.Contains(addr) {
+				continue
+			}
+			// Skip Clash Fake-IP range 198.18.0.0/15
+			if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+				continue
+			}
+			ep := fmt.Sprintf("%s:%d", addr.String(), port)
+			if _, dup := seen[ep]; !dup {
+				seen[ep] = struct{}{}
+				eps = append(eps, ep)
+			}
+		}
+	}
+	return eps
+}

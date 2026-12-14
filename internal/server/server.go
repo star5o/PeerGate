@@ -1,0 +1,1104 @@
+package server
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/star5o/peergate/internal/relay"
+	"github.com/star5o/peergate/internal/store"
+	"github.com/star5o/peergate/pkg/cidr"
+	"github.com/star5o/peergate/pkg/protocol"
+)
+
+const Version = "0.1.0"
+
+type nodeConn struct {
+	nodeID    string
+	networkID string
+	conn      *websocket.Conn
+	sendCh    chan []byte
+	mu        sync.Mutex
+	closed    bool
+}
+
+func (nc *nodeConn) sendJSON(v any) bool {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return false
+	}
+	nc.mu.Lock()
+	defer nc.mu.Unlock()
+	if nc.closed {
+		return false
+	}
+	select {
+	case nc.sendCh <- b:
+		return true
+	default:
+		return false
+	}
+}
+
+func (nc *nodeConn) close() {
+	nc.mu.Lock()
+	if !nc.closed {
+		nc.closed = true
+		close(nc.sendCh)
+		_ = nc.conn.Close()
+	}
+	nc.mu.Unlock()
+}
+
+// Server is the Hong Kong Control Plane + built-in HK WSS Relay + Web Console.
+type Server struct {
+	store         *store.Store
+	relayHub      *relay.Hub
+	publicBaseURL string
+	uiFS          fs.FS
+
+	mu       sync.RWMutex
+	conns    map[string]*nodeConn // nodeID -> live control WS
+	upgrader websocket.Upgrader
+}
+
+// New creates a new PeerGate control plane server.
+func New(st *store.Store, publicBaseURL string, uiFS fs.FS) *Server {
+	st.ResetAllNodesOffline()
+	s := &Server{
+		store:         st,
+		relayHub:      relay.NewHub(st.RelaySecret()),
+		publicBaseURL: strings.TrimRight(strings.TrimSpace(publicBaseURL), "/"),
+		uiFS:          uiFS,
+		conns:         make(map[string]*nodeConn),
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  65536,
+			WriteBufferSize: 65536,
+			CheckOrigin:     func(r *http.Request) bool { return true },
+		},
+	}
+	return s
+}
+
+// RelayHub exposes the built-in HK WSS relay hub for metrics and tests.
+func (s *Server) RelayHub() *relay.Hub {
+	return s.relayHub
+}
+
+// StartBackground starts periodic cleanup (expired nodes, stale flow pruning, ticket refresh).
+func (s *Server) StartBackground(ctx context.Context) {
+	ticker := time.NewTicker(1 * time.Minute)
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				days := 30
+				if v, err := s.store.GetSetting("audit_retention_days"); err == nil {
+					if d, err := strconv.Atoi(v); err == nil && d > 0 {
+						days = d
+					}
+				}
+				s.store.PruneOldFlows(days)
+				s.enforceExpirations()
+			}
+		}
+	}()
+}
+
+func (s *Server) enforceExpirations() {
+	nodes, err := s.store.ListNodes("")
+	if err != nil {
+		return
+	}
+	now := time.Now().Unix()
+	for _, n := range nodes {
+		if n.Online && (n.Disabled || (n.ExpiresAt > 0 && now > n.ExpiresAt)) {
+			s.KickNode(n.ID, "node disabled or expired")
+		}
+	}
+}
+
+// Handler builds the HTTP router for API, WebSockets, and embedded SPA UI.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Public & Node endpoints
+	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
+	mux.HandleFunc("POST /api/v1/join", s.handleJoin)
+	mux.HandleFunc("GET /api/v1/node/config", s.handleNodeConfig)
+	mux.HandleFunc("GET /ws/node", s.handleNodeWS)
+	mux.HandleFunc("GET /ws/relay", s.relayHub.ServeWS)
+
+	// Admin endpoints
+	mux.HandleFunc("GET /api/v1/overview", s.requireAdmin(s.handleOverview))
+	mux.HandleFunc("GET /api/v1/cidr/presets", s.requireAdmin(s.handleCIDRPresets))
+	mux.HandleFunc("POST /api/v1/cidr/validate", s.requireAdmin(s.handleCIDRValidate))
+
+	mux.HandleFunc("GET /api/v1/networks", s.requireAdmin(s.handleListNetworks))
+	mux.HandleFunc("POST /api/v1/networks", s.requireAdmin(s.handleCreateNetwork))
+	mux.HandleFunc("PUT /api/v1/networks/{id}", s.requireAdmin(s.handleUpdateNetwork))
+	mux.HandleFunc("DELETE /api/v1/networks/{id}", s.requireAdmin(s.handleDeleteNetwork))
+
+	mux.HandleFunc("GET /api/v1/users", s.requireAdmin(s.handleListUsers))
+	mux.HandleFunc("POST /api/v1/users", s.requireAdmin(s.handleCreateUser))
+	mux.HandleFunc("PUT /api/v1/users/{id}", s.requireAdmin(s.handleUpdateUser))
+	mux.HandleFunc("DELETE /api/v1/users/{id}", s.requireAdmin(s.handleDeleteUser))
+
+	mux.HandleFunc("GET /api/v1/groups", s.requireAdmin(s.handleListGroups))
+	mux.HandleFunc("POST /api/v1/groups", s.requireAdmin(s.handleCreateGroup))
+	mux.HandleFunc("DELETE /api/v1/groups/{id}", s.requireAdmin(s.handleDeleteGroup))
+
+	mux.HandleFunc("GET /api/v1/nodes", s.requireAdmin(s.handleListNodes))
+	mux.HandleFunc("POST /api/v1/nodes", s.requireAdmin(s.handleCreateNode))
+	mux.HandleFunc("PUT /api/v1/nodes/{id}", s.requireAdmin(s.handleUpdateNode))
+	mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.requireAdmin(s.handleDeleteNode))
+	mux.HandleFunc("POST /api/v1/nodes/{id}/kick", s.requireAdmin(s.handleKickNode))
+
+	mux.HandleFunc("GET /api/v1/invites", s.requireAdmin(s.handleListInvites))
+	mux.HandleFunc("POST /api/v1/invites", s.requireAdmin(s.handleCreateInvite))
+	mux.HandleFunc("DELETE /api/v1/invites/{id}", s.requireAdmin(s.handleDeleteInvite))
+
+	mux.HandleFunc("GET /api/v1/relays", s.requireAdmin(s.handleListRelays))
+	mux.HandleFunc("POST /api/v1/relays", s.requireAdmin(s.handleUpsertRelay))
+	mux.HandleFunc("PUT /api/v1/relays/{id}", s.requireAdmin(s.handleUpsertRelay))
+	mux.HandleFunc("DELETE /api/v1/relays/{id}", s.requireAdmin(s.handleDeleteRelay))
+
+	mux.HandleFunc("GET /api/v1/acl", s.requireAdmin(s.handleListACL))
+	mux.HandleFunc("POST /api/v1/acl", s.requireAdmin(s.handleCreateACL))
+	mux.HandleFunc("PUT /api/v1/acl/{id}", s.requireAdmin(s.handleUpdateACL))
+	mux.HandleFunc("DELETE /api/v1/acl/{id}", s.requireAdmin(s.handleDeleteACL))
+
+	mux.HandleFunc("GET /api/v1/flows", s.requireAdmin(s.handleListFlows))
+	mux.HandleFunc("GET /api/v1/settings", s.requireAdmin(s.handleGetSettings))
+	mux.HandleFunc("PUT /api/v1/settings", s.requireAdmin(s.handleUpdateSettings))
+
+	// SPA static UI fallback
+	mux.HandleFunc("/", s.handleSPA)
+
+	return withCORS(mux)
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Auth tokens (HMAC-SHA256 stateless admin token)
+
+func (s *Server) signAdminToken() string {
+	secret, _ := s.store.GetSetting("jwt_secret")
+	exp := time.Now().Add(7 * 24 * time.Hour).Unix()
+	payload := "admin|" + strconv.FormatInt(exp, 10)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(payload))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + sig
+}
+
+func (s *Server) verifyAdminToken(tok string) bool {
+	parts := strings.SplitN(strings.TrimSpace(tok), ".", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	fields := strings.SplitN(string(raw), "|", 2)
+	if len(fields) != 2 || fields[0] != "admin" {
+		return false
+	}
+	exp, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return false
+	}
+	secret, _ := s.store.GetSetting("jwt_secret")
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(raw)
+	expected := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(expected), []byte(parts[1]))
+}
+
+func (s *Server) isAdmin(r *http.Request) bool {
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		if s.verifyAdminToken(strings.TrimPrefix(auth, "Bearer ")) {
+			return true
+		}
+	}
+	if c, err := r.Cookie("pg_session"); err == nil {
+		return s.verifyAdminToken(c.Value)
+	}
+	return false
+}
+
+func (s *Server) requireAdmin(fn http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAdmin(r) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		fn(w, r)
+	}
+}
+
+// Live push & kick
+
+func (s *Server) BroadcastNetwork(networkID string) {
+	s.mu.RLock()
+	targets := make([]*nodeConn, 0, len(s.conns))
+	for _, nc := range s.conns {
+		if networkID == "" || nc.networkID == networkID {
+			targets = append(targets, nc)
+		}
+	}
+	s.mu.RUnlock()
+
+	for _, nc := range targets {
+		bundle, err := s.store.CompileNodeBundle(nc.nodeID)
+		if err != nil {
+			s.KickNode(nc.nodeID, err.Error())
+			continue
+		}
+		nc.sendJSON(protocol.WSMessage{Type: "config_push", Payload: bundle})
+	}
+}
+
+func (s *Server) KickNode(nodeID, reason string) {
+	s.mu.Lock()
+	nc, ok := s.conns[nodeID]
+	if ok {
+		delete(s.conns, nodeID)
+	}
+	s.mu.Unlock()
+	if ok {
+		nc.sendJSON(protocol.WSMessage{Type: "kick", Payload: map[string]string{"reason": reason}})
+		time.AfterFunc(100*time.Millisecond, nc.close)
+	}
+	_ = s.store.SetNodeOnline(nodeID, false)
+}
+
+// CloseAll closes all active node control WebSocket connections (used on graceful server shutdown).
+func (s *Server) CloseAll() {
+	s.mu.Lock()
+	conns := make([]*nodeConn, 0, len(s.conns))
+	for id, nc := range s.conns {
+		conns = append(conns, nc)
+		delete(s.conns, id)
+	}
+	s.mu.Unlock()
+	for _, nc := range conns {
+		nc.close()
+	}
+}
+
+// Handlers
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      "ok",
+		"version":     Version,
+		"public_url":  s.publicBaseURL,
+		"relay_stats": s.relayHub.Stats(),
+	})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.store.VerifyAdminPassword(req.Password) {
+		writeError(w, http.StatusUnauthorized, "密码错误")
+		return
+	}
+	tok := s.signAdminToken()
+	http.SetCookie(w, &http.Cookie{
+		Name:     "pg_session",
+		Value:    tok,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   7 * 24 * 3600,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "authenticated": true})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:   "pg_session",
+		Value:  "",
+		Path:   "/",
+		MaxAge: -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": s.isAdmin(r),
+		"version":       Version,
+		"public_url":    s.publicBaseURL,
+	})
+}
+
+func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code        string `json:"code"`
+		Name        string `json:"name"`
+		PubKey      string `json:"pub_key"`
+		OS          string `json:"os"`
+		Arch        string `json:"arch"`
+		Version     string `json:"version"`
+		PreferredIP string `json:"preferred_ip"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	node, token, err := s.store.JoinWithInvite(req.Code, req.Name, req.PubKey, req.OS, req.Arch, req.Version, req.PreferredIP)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	bundle, err := s.store.CompileNodeBundle(node.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	go s.BroadcastNetwork(node.NetworkID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":      node.ID,
+		"node_name":    node.Name,
+		"node_token":   token,
+		"overlay_ip":   node.OverlayIP,
+		"network_id":   node.NetworkID,
+		"network_cidr": bundle.NetworkCIDR,
+		"config":       bundle,
+	})
+}
+
+func (s *Server) handleNodeConfig(w http.ResponseWriter, r *http.Request) {
+	tok := extractBearer(r)
+	if tok == "" {
+		writeError(w, http.StatusUnauthorized, "missing node token")
+		return
+	}
+	node, err := s.store.GetNodeByToken(tok)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid node token")
+		return
+	}
+	bundle, err := s.store.CompileNodeBundle(node.ID)
+	if err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, bundle)
+}
+
+func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
+	tok := extractBearer(r)
+	if tok == "" {
+		tok = r.URL.Query().Get("token")
+	}
+	node, err := s.store.GetNodeByToken(tok)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid node token")
+		return
+	}
+	bundle, err := s.store.CompileNodeBundle(node.ID)
+	if err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+
+	ws, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	nc := &nodeConn{
+		nodeID:    node.ID,
+		networkID: node.NetworkID,
+		conn:      ws,
+		sendCh:    make(chan []byte, 64),
+	}
+
+	s.mu.Lock()
+	old := s.conns[node.ID]
+	s.conns[node.ID] = nc
+	s.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
+
+	_ = s.store.SetNodeOnline(node.ID, true)
+	nc.sendJSON(protocol.WSMessage{Type: "config_push", Payload: bundle})
+	go s.BroadcastNetwork(node.NetworkID)
+
+	// Writer goroutine.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pingTicker := time.NewTicker(25 * time.Second)
+		defer pingTicker.Stop()
+		for {
+			select {
+			case msg, ok := <-nc.sendCh:
+				if !ok {
+					return
+				}
+				_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+					return
+				}
+			case <-pingTicker.C:
+				_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if err := ws.WriteMessage(websocket.PingMessage, nil); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	ws.SetPongHandler(func(string) error {
+		_ = ws.SetReadDeadline(time.Now().Add(70 * time.Second))
+		return nil
+	})
+	_ = ws.SetReadDeadline(time.Now().Add(70 * time.Second))
+
+	for {
+		_, data, err := ws.ReadMessage()
+		if err != nil {
+			break
+		}
+		_ = ws.SetReadDeadline(time.Now().Add(70 * time.Second))
+		var env struct {
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(data, &env) != nil {
+			continue
+		}
+		switch env.Type {
+		case "heartbeat":
+			var hb protocol.NodeHeartbeat
+			if json.Unmarshal(env.Payload, &hb) == nil {
+				changed, err := s.store.UpdateNodeHeartbeat(node.ID, hb)
+				if err == nil && changed {
+					go s.BroadcastNetwork(node.NetworkID)
+				}
+			}
+		case "flow_report":
+			var events []protocol.FlowEvent
+			if json.Unmarshal(env.Payload, &events) == nil && len(events) > 0 {
+				if err := s.store.UpsertFlowEvents(node.NetworkID, events); err != nil {
+					log.Printf("flow upsert error: %v", err)
+				}
+			}
+		case "ping":
+			nc.sendJSON(protocol.WSMessage{Type: "pong", Payload: time.Now().Unix()})
+		}
+	}
+
+	nc.close()
+	<-done
+
+	s.mu.Lock()
+	if cur := s.conns[node.ID]; cur == nc {
+		delete(s.conns, node.ID)
+		_ = s.store.SetNodeOnline(node.ID, false)
+	}
+	s.mu.Unlock()
+	go s.BroadcastNetwork(node.NetworkID)
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	netID := r.URL.Query().Get("network_id")
+	networks, _ := s.store.ListNetworks()
+	if netID == "" && len(networks) > 0 {
+		netID = networks[0].ID
+	}
+	nodes, _ := s.store.ListNodes(netID)
+	rules, _ := s.store.ListACLRules(netID)
+	relays, _ := s.store.ListRelays()
+	activeTrue := true
+	activeFlows, _ := s.store.ListFlowEvents(store.FlowFilter{NetworkID: netID, Active: &activeTrue, Limit: 100})
+	blockedFlows, _ := s.store.ListFlowEvents(store.FlowFilter{NetworkID: netID, Action: "blocked", Limit: 100})
+
+	onlineNodes := 0
+	var totalTx, totalRx uint64
+	pathDist := map[string]int{}
+	for _, n := range nodes {
+		if n.Online {
+			onlineNodes++
+			p := n.PrimaryPath
+			if p == "" {
+				p = "idle"
+			}
+			pathDist[p]++
+		}
+		totalTx += n.TxBytes
+		totalRx += n.RxBytes
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":         Version,
+		"public_url":      s.publicBaseURL,
+		"network_id":      netID,
+		"networks":        networks,
+		"total_nodes":     len(nodes),
+		"online_nodes":    onlineNodes,
+		"acl_rules_count": len(rules),
+		"relays_count":    len(relays),
+		"active_flows":    len(activeFlows),
+		"blocked_flows":   len(blockedFlows),
+		"total_tx_bytes":  totalTx,
+		"total_rx_bytes":  totalRx,
+		"path_dist":       pathDist,
+		"hk_relay_stats":  s.relayHub.Stats(),
+		"config_version":  s.store.ConfigVersion(),
+	})
+}
+
+func (s *Server) handleCIDRPresets(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"presets": cidr.Presets()})
+}
+
+func (s *Server) handleCIDRValidate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CIDR string `json:"cidr"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	info, err := cidr.Validate(req.CIDR)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"valid": true, "info": info})
+}
+
+func (s *Server) handleListNetworks(w http.ResponseWriter, r *http.Request) {
+	nets, err := s.store.ListNetworks()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"networks": nets})
+}
+
+func (s *Server) handleCreateNetwork(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name          string `json:"name"`
+		CIDR          string `json:"cidr"`
+		DefaultAction string `json:"default_action"`
+		Description   string `json:"description"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	n, err := s.store.CreateNetwork(req.Name, req.CIDR, req.DefaultAction, req.Description)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, n)
+}
+
+func (s *Server) handleUpdateNetwork(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Name          string `json:"name"`
+		CIDR          string `json:"cidr"`
+		DefaultAction string `json:"default_action"`
+		Description   string `json:"description"`
+		RemapNodes    bool   `json:"remap_nodes"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	n, err := s.store.UpdateNetwork(id, req.Name, req.CIDR, req.DefaultAction, req.Description, req.RemapNodes)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	go s.BroadcastNetwork(id)
+	writeJSON(w, http.StatusOK, n)
+}
+
+func (s *Server) handleDeleteNetwork(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.store.DeleteNetwork(id); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.store.ListUsers()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username    string   `json:"username"`
+		DisplayName string   `json:"display_name"`
+		Role        string   `json:"role"`
+		Note        string   `json:"note"`
+		GroupIDs    []string `json:"group_ids"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	u, err := s.store.CreateUser(req.Username, req.DisplayName, req.Role, req.Note, req.GroupIDs)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, u)
+}
+
+func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		DisplayName string   `json:"display_name"`
+		Role        string   `json:"role"`
+		Note        string   `json:"note"`
+		Disabled    bool     `json:"disabled"`
+		GroupIDs    []string `json:"group_ids"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.store.UpdateUser(id, req.DisplayName, req.Role, req.Note, req.Disabled, req.GroupIDs); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	go s.BroadcastNetwork("")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteUser(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	go s.BroadcastNetwork("")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
+	groups, err := s.store.ListGroups()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
+}
+
+func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	g, err := s.store.CreateGroup(req.Name, req.Description)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, g)
+}
+
+func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteGroup(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	go s.BroadcastNetwork("")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	nodes, err := s.store.ListNodes(r.URL.Query().Get("network_id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
+}
+
+func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		NetworkID   string `json:"network_id"`
+		UserID      string `json:"user_id"`
+		Name        string `json:"name"`
+		Role        string `json:"role"`
+		PubKey      string `json:"pub_key"`
+		PreferredIP string `json:"preferred_ip"`
+		OS          string `json:"os"`
+		ExpiresAt   int64  `json:"expires_at"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.NetworkID == "" {
+		req.NetworkID = "net-default"
+	}
+	if req.UserID == "" {
+		req.UserID = "usr-admin"
+	}
+	node, token, err := s.store.CreateNode(req.NetworkID, req.UserID, req.Name, req.Role, req.PubKey, req.PreferredIP, req.OS, "", "", req.ExpiresAt)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	go s.BroadcastNetwork(node.NetworkID)
+	writeJSON(w, http.StatusCreated, map[string]any{"node": node, "node_token": token})
+}
+
+func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Name      string `json:"name"`
+		Role      string `json:"role"`
+		OverlayIP string `json:"overlay_ip"`
+		Disabled  bool   `json:"disabled"`
+		ExpiresAt int64  `json:"expires_at"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	node, err := s.store.UpdateNode(id, req.Name, req.Role, req.OverlayIP, req.Disabled, req.ExpiresAt)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if node.Disabled {
+		s.KickNode(node.ID, "disabled by admin")
+	}
+	go s.BroadcastNetwork(node.NetworkID)
+	writeJSON(w, http.StatusOK, node)
+}
+
+func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	node, _ := s.store.GetNode(id)
+	s.KickNode(id, "deleted by admin")
+	if err := s.store.DeleteNode(id); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if node != nil {
+		go s.BroadcastNetwork(node.NetworkID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleKickNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.KickNode(id, "kicked by admin")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListInvites(w http.ResponseWriter, r *http.Request) {
+	invs, err := s.store.ListInvites(r.URL.Query().Get("network_id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invites": invs})
+}
+
+func (s *Server) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
+	var req store.Invite
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	inv, err := s.store.CreateInvite(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, inv)
+}
+
+func (s *Server) handleDeleteInvite(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteInvite(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListRelays(w http.ResponseWriter, r *http.Request) {
+	relays, err := s.store.ListRelays()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"relays":         relays,
+		"relay_secret":   s.store.RelaySecret(),
+		"hk_relay_stats": s.relayHub.Stats(),
+	})
+}
+
+func (s *Server) handleUpsertRelay(w http.ResponseWriter, r *http.Request) {
+	var req protocol.RelayInfo
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if id := r.PathValue("id"); id != "" {
+		req.ID = id
+	}
+	res, err := s.store.UpsertRelay(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	go s.BroadcastNetwork("")
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDeleteRelay(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteRelay(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	go s.BroadcastNetwork("")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListACL(w http.ResponseWriter, r *http.Request) {
+	rules, err := s.store.ListACLRules(r.URL.Query().Get("network_id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+}
+
+func (s *Server) handleCreateACL(w http.ResponseWriter, r *http.Request) {
+	var req store.ACLRule
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rule, err := s.store.CreateACLRule(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	go s.BroadcastNetwork(rule.NetworkID)
+	writeJSON(w, http.StatusCreated, rule)
+}
+
+func (s *Server) handleUpdateACL(w http.ResponseWriter, r *http.Request) {
+	var req store.ACLRule
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ID = r.PathValue("id")
+	rule, err := s.store.UpdateACLRule(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	go s.BroadcastNetwork(rule.NetworkID)
+	writeJSON(w, http.StatusOK, rule)
+}
+
+func (s *Server) handleDeleteACL(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteACLRule(r.PathValue("id")); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	go s.BroadcastNetwork("")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := store.FlowFilter{
+		NetworkID: q.Get("network_id"),
+		Action:    q.Get("action"),
+		Query:     q.Get("q"),
+	}
+	if a := q.Get("active"); a == "true" || a == "1" {
+		v := true
+		f.Active = &v
+	} else if a == "false" || a == "0" {
+		v := false
+		f.Active = &v
+	}
+	if lim, err := strconv.Atoi(q.Get("limit")); err == nil && lim > 0 {
+		f.Limit = lim
+	}
+	flows, err := s.store.ListFlowEvents(f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if flows == nil {
+		flows = []protocol.FlowEvent{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"flows": flows})
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	retDays, _ := s.store.GetSetting("audit_retention_days")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"public_url":           s.publicBaseURL,
+		"relay_secret":         s.store.RelaySecret(),
+		"audit_retention_days": retDays,
+		"version":              Version,
+	})
+}
+
+func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		NewPassword        string `json:"new_password"`
+		AuditRetentionDays int    `json:"audit_retention_days"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.NewPassword != "" {
+		if err := s.store.UpdateAdminPassword(req.NewPassword); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.AuditRetentionDays > 0 {
+		_ = s.store.SetSetting("audit_retention_days", strconv.Itoa(req.AuditRetentionDays))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	if s.uiFS == nil {
+		http.NotFound(w, r)
+		return
+	}
+	clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if clean == "" {
+		clean = "index.html"
+	}
+	f, err := s.uiFS.Open(clean)
+	if err != nil {
+		clean = "index.html"
+		f, err = s.uiFS.Open(clean)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil || stat.IsDir() {
+		f.Close()
+		f, err = s.uiFS.Open("index.html")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer f.Close()
+		clean = "index.html"
+	}
+	switch {
+	case strings.HasSuffix(clean, ".html"):
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	case strings.HasSuffix(clean, ".js"):
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	case strings.HasSuffix(clean, ".css"):
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	case strings.HasSuffix(clean, ".svg"):
+		w.Header().Set("Content-Type", "image/svg+xml")
+	case strings.HasSuffix(clean, ".png"):
+		w.Header().Set("Content-Type", "image/png")
+	case strings.HasSuffix(clean, ".json"):
+		w.Header().Set("Content-Type", "application/json")
+	}
+	_, _ = io.Copy(w, f)
+}
+
+func extractBearer(r *http.Request) string {
+	auth := r.Header.Get("Authorization")
+	if strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	return ""
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
+	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

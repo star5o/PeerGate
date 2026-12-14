@@ -1,0 +1,1648 @@
+package store
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/star5o/peergate/pkg/cidr"
+	"github.com/star5o/peergate/pkg/protocol"
+	"golang.org/x/crypto/bcrypt"
+	_ "modernc.org/sqlite"
+)
+
+// Domain models stored in SQLite and returned by Control Plane REST APIs.
+
+type Network struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	CIDR          string `json:"cidr"`
+	DefaultAction string `json:"default_action"` // deny | allow
+	Description   string `json:"description"`
+	Warning       string `json:"warning,omitempty"`
+	NodeCount     int    `json:"node_count"`
+	OnlineCount   int    `json:"online_count"`
+	CreatedAt     int64  `json:"created_at"`
+	UpdatedAt     int64  `json:"updated_at"`
+}
+
+type User struct {
+	ID          string   `json:"id"`
+	Username    string   `json:"username"`
+	DisplayName string   `json:"display_name"`
+	Role        string   `json:"role"` // admin | member | visitor
+	Note        string   `json:"note"`
+	Disabled    bool     `json:"disabled"`
+	GroupIDs    []string `json:"group_ids"`
+	GroupNames  []string `json:"group_names"`
+	CreatedAt   int64    `json:"created_at"`
+}
+
+type Group struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	MemberCount int    `json:"member_count"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+type Node struct {
+	ID              string                   `json:"id"`
+	NetworkID       string                   `json:"network_id"`
+	UserID          string                   `json:"user_id"`
+	Username        string                   `json:"username"`
+	DisplayName     string                   `json:"display_name"`
+	GroupNames      []string                 `json:"group_names"`
+	Name            string                   `json:"name"`
+	Role            string                   `json:"role"` // admin | server | member | visitor
+	OverlayIP       string                   `json:"overlay_ip"`
+	PubKey          string                   `json:"pub_key"`
+	NodeToken       string                   `json:"-"` // never exposed in list APIs
+	DirectEndpoints []string                 `json:"direct_endpoints"`
+	OS              string                   `json:"os"`
+	Arch            string                   `json:"arch"`
+	Version         string                   `json:"version"`
+	Mode            string                   `json:"mode"`
+	Online          bool                     `json:"online"`
+	PrimaryPath     string                   `json:"primary_path"`
+	AvgRTTMs        float64                  `json:"avg_rtt_ms"`
+	TxBytes         uint64                   `json:"tx_bytes"`
+	RxBytes         uint64                   `json:"rx_bytes"`
+	PeerStates      []protocol.PeerPathState `json:"peer_states"`
+	LastSeen        int64                    `json:"last_seen"`
+	ExpiresAt       int64                    `json:"expires_at"` // 0 = never
+	Disabled        bool                     `json:"disabled"`
+	CreatedAt       int64                    `json:"created_at"`
+}
+
+type Invite struct {
+	ID           string `json:"id"`
+	Code         string `json:"code"`
+	NetworkID    string `json:"network_id"`
+	UserID       string `json:"user_id"`
+	Username     string `json:"username"`
+	GroupID      string `json:"group_id"`
+	GroupName    string `json:"group_name"`
+	NamePrefix   string `json:"name_prefix"`
+	Role         string `json:"role"`
+	MaxUses      int    `json:"max_uses"`
+	UsedCount    int    `json:"used_count"`
+	NodeTTLHours int    `json:"node_ttl_hours"` // 0 = never expires
+	ExpiresAt    int64  `json:"expires_at"`
+	Note         string `json:"note"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
+type ACLRule struct {
+	ID        string `json:"id"`
+	NetworkID string `json:"network_id"`
+	Name      string `json:"name"`
+	Priority  int    `json:"priority"`
+	Enabled   bool   `json:"enabled"`
+	Action    string `json:"action"`   // allow | deny
+	SrcType   string `json:"src_type"` // all | group | user | node
+	SrcID     string `json:"src_id"`
+	DstType   string `json:"dst_type"` // all | group | user | node
+	DstID     string `json:"dst_id"`
+	Protocols string `json:"protocols"` // all | tcp | udp | icmp | tcp,udp
+	Ports     string `json:"ports"`     // * | 22,80,443,8000-8090
+	Note      string `json:"note"`
+	ExpiresAt int64  `json:"expires_at"` // 0 = never
+	CreatedAt int64  `json:"created_at"`
+}
+
+type FlowFilter struct {
+	NetworkID string
+	Active    *bool
+	Action    string // allowed | blocked | ""
+	Query     string // matches src/dst name/ip/port
+	Limit     int
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+// Open initializes the SQLite database with WAL mode and runs migrations + initial seeding.
+func Open(dbPath string, defaultCIDR string, publicBaseURL string) (*Store, error) {
+	dsn := dbPath
+	if dsn != ":memory:" && !strings.Contains(dsn, "?") {
+		dsn += "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // SQLite single-writer safety
+
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.seed(defaultCIDR, publicBaseURL); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) migrate() error {
+	schema := `
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS networks (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	cidr TEXT NOT NULL,
+	default_action TEXT NOT NULL DEFAULT 'deny',
+	description TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+	id TEXT PRIMARY KEY,
+	username TEXT NOT NULL UNIQUE,
+	display_name TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT 'member',
+	note TEXT NOT NULL DEFAULT '',
+	disabled INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS groups (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_groups (
+	user_id TEXT NOT NULL,
+	group_id TEXT NOT NULL,
+	PRIMARY KEY (user_id, group_id)
+);
+CREATE TABLE IF NOT EXISTS nodes (
+	id TEXT PRIMARY KEY,
+	network_id TEXT NOT NULL,
+	user_id TEXT NOT NULL DEFAULT '',
+	name TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT 'member',
+	overlay_ip TEXT NOT NULL,
+	pub_key TEXT NOT NULL UNIQUE,
+	node_token TEXT NOT NULL UNIQUE,
+	direct_endpoints_json TEXT NOT NULL DEFAULT '[]',
+	os TEXT NOT NULL DEFAULT '',
+	arch TEXT NOT NULL DEFAULT '',
+	version TEXT NOT NULL DEFAULT '',
+	mode TEXT NOT NULL DEFAULT 'auto',
+	online INTEGER NOT NULL DEFAULT 0,
+	primary_path TEXT NOT NULL DEFAULT 'offline',
+	avg_rtt_ms REAL NOT NULL DEFAULT 0,
+	tx_bytes INTEGER NOT NULL DEFAULT 0,
+	rx_bytes INTEGER NOT NULL DEFAULT 0,
+	peer_states_json TEXT NOT NULL DEFAULT '[]',
+	last_seen INTEGER NOT NULL DEFAULT 0,
+	expires_at INTEGER NOT NULL DEFAULT 0,
+	disabled INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	UNIQUE(network_id, overlay_ip)
+);
+CREATE TABLE IF NOT EXISTS invites (
+	id TEXT PRIMARY KEY,
+	code TEXT NOT NULL UNIQUE,
+	network_id TEXT NOT NULL,
+	user_id TEXT NOT NULL DEFAULT '',
+	group_id TEXT NOT NULL DEFAULT '',
+	name_prefix TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT 'visitor',
+	max_uses INTEGER NOT NULL DEFAULT 1,
+	used_count INTEGER NOT NULL DEFAULT 0,
+	node_ttl_hours INTEGER NOT NULL DEFAULT 0,
+	expires_at INTEGER NOT NULL DEFAULT 0,
+	note TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS relays (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	region TEXT NOT NULL,
+	priority INTEGER NOT NULL DEFAULT 50,
+	udp_addr TEXT NOT NULL DEFAULT '',
+	wss_url TEXT NOT NULL DEFAULT '',
+	cert_sha256 TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS acl_rules (
+	id TEXT PRIMARY KEY,
+	network_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	priority INTEGER NOT NULL DEFAULT 100,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	action TEXT NOT NULL DEFAULT 'allow',
+	src_type TEXT NOT NULL,
+	src_id TEXT NOT NULL DEFAULT '',
+	dst_type TEXT NOT NULL,
+	dst_id TEXT NOT NULL DEFAULT '',
+	protocols TEXT NOT NULL DEFAULT 'all',
+	ports TEXT NOT NULL DEFAULT '*',
+	note TEXT NOT NULL DEFAULT '',
+	expires_at INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS flow_logs (
+	flow_key TEXT PRIMARY KEY,
+	network_id TEXT NOT NULL,
+	src_node_id TEXT NOT NULL DEFAULT '',
+	src_name TEXT NOT NULL DEFAULT '',
+	src_ip TEXT NOT NULL DEFAULT '',
+	dst_node_id TEXT NOT NULL DEFAULT '',
+	dst_name TEXT NOT NULL DEFAULT '',
+	dst_ip TEXT NOT NULL DEFAULT '',
+	protocol TEXT NOT NULL DEFAULT '',
+	dst_port INTEGER NOT NULL DEFAULT 0,
+	action TEXT NOT NULL DEFAULT 'allowed',
+	rule_name TEXT NOT NULL DEFAULT '',
+	path_type TEXT NOT NULL DEFAULT '',
+	bytes_tx INTEGER NOT NULL DEFAULT 0,
+	bytes_rx INTEGER NOT NULL DEFAULT 0,
+	packets INTEGER NOT NULL DEFAULT 0,
+	started_at INTEGER NOT NULL DEFAULT 0,
+	last_seen INTEGER NOT NULL DEFAULT 0,
+	active INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_flows_net_last ON flow_logs(network_id, last_seen DESC);
+CREATE INDEX IF NOT EXISTS idx_flows_net_active ON flow_logs(network_id, active);
+`
+	_, err := s.db.Exec(schema)
+	return err
+}
+
+func (s *Store) seed(defaultCIDR, publicBaseURL string) error {
+	now := time.Now().Unix()
+
+	if _, err := s.GetSetting("jwt_secret"); err != nil {
+		_ = s.SetSetting("jwt_secret", randomHex(32))
+	}
+	if _, err := s.GetSetting("relay_secret"); err != nil {
+		_ = s.SetSetting("relay_secret", randomHex(32))
+	}
+	if _, err := s.GetSetting("config_version"); err != nil {
+		_ = s.SetSetting("config_version", "1")
+	}
+	if _, err := s.GetSetting("audit_retention_days"); err != nil {
+		_ = s.SetSetting("audit_retention_days", "30")
+	}
+
+	// Ensure default admin user exists.
+	var userCount int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&userCount)
+	if userCount == 0 {
+		_, err := s.db.Exec(`INSERT INTO users(id, username, display_name, role, note, disabled, created_at) VALUES(?,?,?,?,?,0,?)`,
+			"usr-admin", "admin", "管理员", "admin", "默认网络所有者", now)
+		if err != nil {
+			return err
+		}
+		_, _ = s.db.Exec(`INSERT INTO groups(id, name, description, created_at) VALUES(?,?,?,?)`,
+			"grp-admins", "admins", "管理员组（拥有全网访问权限）", now)
+		_, _ = s.db.Exec(`INSERT INTO groups(id, name, description, created_at) VALUES(?,?,?,?)`,
+			"grp-servers", "servers", "实验室/机房服务器节点（GPU 服务器、工作站等）", now)
+		_, _ = s.db.Exec(`INSERT INTO groups(id, name, description, created_at) VALUES(?,?,?,?)`,
+			"grp-visitors", "visitors", "外部访客与师弟组（按规则受限访问）", now)
+		_, _ = s.db.Exec(`INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES('usr-admin','grp-admins')`)
+	}
+
+	// Ensure default network exists with validated private CIDR.
+	var netCount int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM networks`).Scan(&netCount)
+	if netCount == 0 {
+		c := strings.TrimSpace(defaultCIDR)
+		if c == "" {
+			c = "10.8.0.0/24"
+		}
+		info, err := cidr.Validate(c)
+		if err != nil {
+			info, _ = cidr.Validate("10.8.0.0/24")
+		}
+		_, err = s.db.Exec(`INSERT INTO networks(id, name, cidr, default_action, description, created_at, updated_at) VALUES(?,?,?,?,?,?,?)`,
+			"net-default", "主网络", info.CIDR, "deny", "默认零信任私有组网（可自定义任意私网 CIDR）", now, now)
+		if err != nil {
+			return err
+		}
+		// Seed explicit default admin allow-all ACL rule so policy is transparent.
+		_, _ = s.db.Exec(`INSERT INTO acl_rules(id, network_id, name, priority, enabled, action, src_type, src_id, dst_type, dst_id, protocols, ports, note, expires_at, created_at)
+			VALUES(?,?,?,?,1,'allow','group','grp-admins','all','','all','*','管理员可访问全网所有设备与端口',0,?)`,
+			"acl-admin-all", "net-default", "管理员全放行", 10, now)
+	}
+
+	// Ensure HK built-in WSS relay entry exists.
+	var relayCount int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM relays`).Scan(&relayCount)
+	if relayCount == 0 {
+		wssURL := "wss://pg.example.com/ws/relay"
+		if publicBaseURL != "" {
+			u := strings.TrimRight(publicBaseURL, "/")
+			if strings.HasPrefix(u, "https://") {
+				wssURL = "wss://" + strings.TrimPrefix(u, "https://") + "/ws/relay"
+			} else if strings.HasPrefix(u, "http://") {
+				wssURL = "ws://" + strings.TrimPrefix(u, "http://") + "/ws/relay"
+			}
+		}
+		_, _ = s.db.Exec(`INSERT INTO relays(id, name, region, priority, udp_addr, wss_url, cert_sha256, enabled, created_at) VALUES(?,?,?,?,?,?,?,1,?)`,
+			"relay-hk-builtin", "香港控制面内置中继 (WSS)", "hk", 90, "", wssURL, "", now)
+	}
+	return nil
+}
+
+// Settings helpers
+
+func (s *Store) GetSetting(key string) (string, error) {
+	var v string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v)
+	return v, err
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO settings(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+func (s *Store) BumpConfigVersion() int64 {
+	var cur int64 = 1
+	if v, err := s.GetSetting("config_version"); err == nil {
+		fmt.Sscanf(v, "%d", &cur)
+	}
+	cur++
+	_ = s.SetSetting("config_version", fmt.Sprintf("%d", cur))
+	return cur
+}
+
+func (s *Store) ConfigVersion() int64 {
+	var cur int64 = 1
+	if v, err := s.GetSetting("config_version"); err == nil {
+		fmt.Sscanf(v, "%d", &cur)
+	}
+	return cur
+}
+
+func (s *Store) RelaySecret() string {
+	v, _ := s.GetSetting("relay_secret")
+	return v
+}
+
+func (s *Store) EnsureAdminPassword(plain string) (string, bool, error) {
+	if _, err := s.GetSetting("admin_password_hash"); err == nil {
+		return "", false, nil
+	}
+	generated := false
+	if strings.TrimSpace(plain) == "" {
+		plain = "pg-" + randomHex(8)
+		generated = true
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	if err != nil {
+		return "", false, err
+	}
+	if err := s.SetSetting("admin_password_hash", string(hash)); err != nil {
+		return "", false, err
+	}
+	return plain, generated, nil
+}
+
+func (s *Store) VerifyAdminPassword(plain string) bool {
+	hash, err := s.GetSetting("admin_password_hash")
+	if err != nil {
+		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
+}
+
+func (s *Store) UpdateAdminPassword(plain string) error {
+	if len(plain) < 6 {
+		return errors.New("password must be at least 6 characters")
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	return s.SetSetting("admin_password_hash", string(hash))
+}
+
+// Networks (with custom private CIDR support!)
+
+func (s *Store) ListNetworks() ([]Network, error) {
+	rows, err := s.db.Query(`
+		SELECT n.id, n.name, n.cidr, n.default_action, n.description, n.created_at, n.updated_at,
+		       COUNT(nd.id), COALESCE(SUM(CASE WHEN nd.online=1 THEN 1 ELSE 0 END), 0)
+		FROM networks n
+		LEFT JOIN nodes nd ON nd.network_id = n.id
+		GROUP BY n.id
+		ORDER BY n.created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Network
+	for rows.Next() {
+		var n Network
+		if err := rows.Scan(&n.ID, &n.Name, &n.CIDR, &n.DefaultAction, &n.Description, &n.CreatedAt, &n.UpdatedAt, &n.NodeCount, &n.OnlineCount); err != nil {
+			return nil, err
+		}
+		if info, err := cidr.Validate(n.CIDR); err == nil {
+			n.Warning = info.Warning
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func (s *Store) GetNetwork(id string) (*Network, error) {
+	var n Network
+	err := s.db.QueryRow(`SELECT id, name, cidr, default_action, description, created_at, updated_at FROM networks WHERE id=?`, id).
+		Scan(&n.ID, &n.Name, &n.CIDR, &n.DefaultAction, &n.Description, &n.CreatedAt, &n.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if info, err := cidr.Validate(n.CIDR); err == nil {
+		n.Warning = info.Warning
+	}
+	return &n, nil
+}
+
+func (s *Store) CreateNetwork(name, rawCIDR, defaultAction, description string) (*Network, error) {
+	info, err := cidr.Validate(rawCIDR)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(name) == "" {
+		return nil, errors.New("network name required")
+	}
+	if defaultAction != "allow" && defaultAction != "deny" {
+		defaultAction = "deny"
+	}
+	now := time.Now().Unix()
+	id := "net-" + shortID()
+	_, err = s.db.Exec(`INSERT INTO networks(id, name, cidr, default_action, description, created_at, updated_at) VALUES(?,?,?,?,?,?,?)`,
+		id, strings.TrimSpace(name), info.CIDR, defaultAction, strings.TrimSpace(description), now, now)
+	if err != nil {
+		return nil, err
+	}
+	// Seed default admin allow rule for the new network.
+	_, _ = s.db.Exec(`INSERT INTO acl_rules(id, network_id, name, priority, enabled, action, src_type, src_id, dst_type, dst_id, protocols, ports, note, expires_at, created_at)
+		VALUES(?,?,?,?,1,'allow','group','grp-admins','all','','all','*','管理员全放行',0,?)`,
+		"acl-"+shortID(), id, "管理员全放行", 10, now)
+	s.BumpConfigVersion()
+	return s.GetNetwork(id)
+}
+
+// UpdateNetwork updates network name, default_action, description, and optionally migrates CIDR
+// (automatically re-allocating overlay IPs of existing nodes if remapNodes=true).
+func (s *Store) UpdateNetwork(id, name, rawCIDR, defaultAction, description string, remapNodes bool) (*Network, error) {
+	cur, err := s.GetNetwork(id)
+	if err != nil {
+		return nil, err
+	}
+	newCIDR := cur.CIDR
+	if strings.TrimSpace(rawCIDR) != "" {
+		info, err := cidr.Validate(rawCIDR)
+		if err != nil {
+			return nil, err
+		}
+		newCIDR = info.CIDR
+	}
+	if strings.TrimSpace(name) != "" {
+		cur.Name = strings.TrimSpace(name)
+	}
+	if defaultAction == "allow" || defaultAction == "deny" {
+		cur.DefaultAction = defaultAction
+	}
+	cur.Description = strings.TrimSpace(description)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if newCIDR != cur.CIDR {
+		rows, err := tx.Query(`SELECT id, overlay_ip FROM nodes WHERE network_id=? ORDER BY created_at ASC`, id)
+		if err != nil {
+			return nil, err
+		}
+		type nodeIP struct{ id, ip string }
+		var existing []nodeIP
+		for rows.Next() {
+			var ni nodeIP
+			if err := rows.Scan(&ni.id, &ni.ip); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			existing = append(existing, ni)
+		}
+		rows.Close()
+
+		if len(existing) > 0 && !remapNodes {
+			// Ensure every existing node IP fits inside newCIDR.
+			for _, ni := range existing {
+				if !cidr.Contains(newCIDR, ni.ip) {
+					return nil, fmt.Errorf("existing node IP %s does not fit in %s; set remap_nodes=true to re-allocate IPs automatically", ni.ip, newCIDR)
+				}
+			}
+		} else if len(existing) > 0 && remapNodes {
+			var used []string
+			// First assign temporary unique placeholders to avoid UNIQUE(network_id, overlay_ip) collisions.
+			for i, ni := range existing {
+				if _, err := tx.Exec(`UPDATE nodes SET overlay_ip=? WHERE id=?`, fmt.Sprintf("migrating-%d-%s", i, ni.id), ni.id); err != nil {
+					return nil, err
+				}
+			}
+			for _, ni := range existing {
+				ip, err := cidr.Allocate(newCIDR, used, "")
+				if err != nil {
+					return nil, err
+				}
+				used = append(used, ip)
+				if _, err := tx.Exec(`UPDATE nodes SET overlay_ip=? WHERE id=?`, ip, ni.id); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	_, err = tx.Exec(`UPDATE networks SET name=?, cidr=?, default_action=?, description=?, updated_at=? WHERE id=?`,
+		cur.Name, newCIDR, cur.DefaultAction, cur.Description, time.Now().Unix(), id)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.BumpConfigVersion()
+	return s.GetNetwork(id)
+}
+
+func (s *Store) DeleteNetwork(id string) error {
+	if id == "net-default" {
+		return errors.New("cannot delete default network")
+	}
+	_, err := s.db.Exec(`DELETE FROM acl_rules WHERE network_id=?`, id)
+	if err != nil {
+		return err
+	}
+	_, _ = s.db.Exec(`DELETE FROM invites WHERE network_id=?`, id)
+	_, _ = s.db.Exec(`DELETE FROM nodes WHERE network_id=?`, id)
+	_, _ = s.db.Exec(`DELETE FROM flow_logs WHERE network_id=?`, id)
+	_, err = s.db.Exec(`DELETE FROM networks WHERE id=?`, id)
+	s.BumpConfigVersion()
+	return err
+}
+
+// Users & Groups
+
+func (s *Store) ListUsers() ([]User, error) {
+	rows, err := s.db.Query(`SELECT id, username, display_name, role, note, disabled, created_at FROM users ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	var users []User
+	for rows.Next() {
+		var u User
+		var dis int
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.Note, &dis, &u.CreatedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		u.Disabled = dis != 0
+		u.GroupIDs = []string{}
+		u.GroupNames = []string{}
+		users = append(users, u)
+	}
+	rows.Close()
+	ugRows, err := s.db.Query(`SELECT ug.user_id, g.id, g.name FROM user_groups ug JOIN groups g ON g.id = ug.group_id`)
+	if err == nil {
+		defer ugRows.Close()
+		gMapID := map[string][]string{}
+		gMapName := map[string][]string{}
+		for ugRows.Next() {
+			var uid, gid, gname string
+			if ugRows.Scan(&uid, &gid, &gname) == nil {
+				gMapID[uid] = append(gMapID[uid], gid)
+				gMapName[uid] = append(gMapName[uid], gname)
+			}
+		}
+		for i := range users {
+			if ids, ok := gMapID[users[i].ID]; ok {
+				users[i].GroupIDs = ids
+				users[i].GroupNames = gMapName[users[i].ID]
+			}
+		}
+	}
+	return users, nil
+}
+
+func (s *Store) CreateUser(username, displayName, role, note string, groupIDs []string) (*User, error) {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil, errors.New("username required")
+	}
+	if displayName == "" {
+		displayName = username
+	}
+	if role != "admin" && role != "member" && role != "visitor" {
+		role = "visitor"
+	}
+	id := "usr-" + shortID()
+	now := time.Now().Unix()
+	_, err := s.db.Exec(`INSERT INTO users(id, username, display_name, role, note, disabled, created_at) VALUES(?,?,?,?,?,0,?)`,
+		id, username, displayName, role, strings.TrimSpace(note), now)
+	if err != nil {
+		return nil, err
+	}
+	for _, gid := range groupIDs {
+		if strings.TrimSpace(gid) != "" {
+			_, _ = s.db.Exec(`INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES(?,?)`, id, strings.TrimSpace(gid))
+		}
+	}
+	s.BumpConfigVersion()
+	users, _ := s.ListUsers()
+	for i := range users {
+		if users[i].ID == id {
+			return &users[i], nil
+		}
+	}
+	return nil, errors.New("user not found after insert")
+}
+
+func (s *Store) UpdateUser(id, displayName, role, note string, disabled bool, groupIDs []string) error {
+	dis := 0
+	if disabled {
+		dis = 1
+	}
+	_, err := s.db.Exec(`UPDATE users SET display_name=?, role=?, note=?, disabled=? WHERE id=?`,
+		displayName, role, note, dis, id)
+	if err != nil {
+		return err
+	}
+	if groupIDs != nil {
+		_, _ = s.db.Exec(`DELETE FROM user_groups WHERE user_id=?`, id)
+		for _, gid := range groupIDs {
+			if strings.TrimSpace(gid) != "" {
+				_, _ = s.db.Exec(`INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES(?,?)`, id, strings.TrimSpace(gid))
+			}
+		}
+	}
+	s.BumpConfigVersion()
+	return nil
+}
+
+func (s *Store) DeleteUser(id string) error {
+	if id == "usr-admin" {
+		return errors.New("cannot delete default admin user")
+	}
+	_, _ = s.db.Exec(`DELETE FROM user_groups WHERE user_id=?`, id)
+	_, err := s.db.Exec(`DELETE FROM users WHERE id=?`, id)
+	s.BumpConfigVersion()
+	return err
+}
+
+func (s *Store) ListGroups() ([]Group, error) {
+	rows, err := s.db.Query(`
+		SELECT g.id, g.name, g.description, g.created_at, COUNT(ug.user_id)
+		FROM groups g
+		LEFT JOIN user_groups ug ON ug.group_id = g.id
+		GROUP BY g.id
+		ORDER BY g.created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Group
+	for rows.Next() {
+		var g Group
+		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &g.CreatedAt, &g.MemberCount); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, nil
+}
+
+func (s *Store) CreateGroup(name, description string) (*Group, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("group name required")
+	}
+	id := "grp-" + shortID()
+	now := time.Now().Unix()
+	_, err := s.db.Exec(`INSERT INTO groups(id, name, description, created_at) VALUES(?,?,?,?)`, id, name, strings.TrimSpace(description), now)
+	if err != nil {
+		return nil, err
+	}
+	s.BumpConfigVersion()
+	return &Group{ID: id, Name: name, Description: description, CreatedAt: now}, nil
+}
+
+func (s *Store) DeleteGroup(id string) error {
+	if id == "grp-admins" {
+		return errors.New("cannot delete admins group")
+	}
+	_, _ = s.db.Exec(`DELETE FROM user_groups WHERE group_id=?`, id)
+	_, err := s.db.Exec(`DELETE FROM groups WHERE id=?`, id)
+	s.BumpConfigVersion()
+	return err
+}
+
+// Relays
+
+func (s *Store) ListRelays() ([]protocol.RelayInfo, error) {
+	rows, err := s.db.Query(`SELECT id, name, region, priority, udp_addr, wss_url, cert_sha256, enabled FROM relays ORDER BY priority ASC, created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.RelayInfo
+	for rows.Next() {
+		var r protocol.RelayInfo
+		var en int
+		if err := rows.Scan(&r.ID, &r.Name, &r.Region, &r.Priority, &r.UDPAddr, &r.WSSURL, &r.CertSHA256, &en); err != nil {
+			return nil, err
+		}
+		r.Enabled = en != 0
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (s *Store) UpsertRelay(r protocol.RelayInfo) (*protocol.RelayInfo, error) {
+	if strings.TrimSpace(r.Name) == "" {
+		return nil, errors.New("relay name required")
+	}
+	if r.ID == "" {
+		r.ID = "relay-" + shortID()
+	}
+	if r.Region == "" {
+		r.Region = "bj"
+	}
+	if r.Priority <= 0 {
+		switch r.Region {
+		case "campus":
+			r.Priority = 10
+		case "bj":
+			r.Priority = 50
+		default:
+			r.Priority = 90
+		}
+	}
+	en := 0
+	if r.Enabled {
+		en = 1
+	}
+	_, err := s.db.Exec(`INSERT INTO relays(id, name, region, priority, udp_addr, wss_url, cert_sha256, enabled, created_at)
+		VALUES(?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET name=excluded.name, region=excluded.region, priority=excluded.priority,
+		udp_addr=excluded.udp_addr, wss_url=excluded.wss_url, cert_sha256=excluded.cert_sha256, enabled=excluded.enabled`,
+		r.ID, strings.TrimSpace(r.Name), r.Region, r.Priority, strings.TrimSpace(r.UDPAddr),
+		strings.TrimSpace(r.WSSURL), strings.ToUpper(strings.TrimSpace(r.CertSHA256)), en, time.Now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	s.BumpConfigVersion()
+	return &r, nil
+}
+
+func (s *Store) DeleteRelay(id string) error {
+	_, err := s.db.Exec(`DELETE FROM relays WHERE id=?`, id)
+	s.BumpConfigVersion()
+	return err
+}
+
+// Invites & Node Enrollment
+
+func (s *Store) ListInvites(networkID string) ([]Invite, error) {
+	q := `SELECT i.id, i.code, i.network_id, i.user_id, COALESCE(u.username,''), i.group_id, COALESCE(g.name,''),
+	             i.name_prefix, i.role, i.max_uses, i.used_count, i.node_ttl_hours, i.expires_at, i.note, i.created_at
+	      FROM invites i
+	      LEFT JOIN users u ON u.id = i.user_id
+	      LEFT JOIN groups g ON g.id = i.group_id`
+	var args []any
+	if networkID != "" {
+		q += ` WHERE i.network_id=?`
+		args = append(args, networkID)
+	}
+	q += ` ORDER BY i.created_at DESC`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Invite
+	for rows.Next() {
+		var inv Invite
+		if err := rows.Scan(&inv.ID, &inv.Code, &inv.NetworkID, &inv.UserID, &inv.Username, &inv.GroupID, &inv.GroupName,
+			&inv.NamePrefix, &inv.Role, &inv.MaxUses, &inv.UsedCount, &inv.NodeTTLHours, &inv.ExpiresAt, &inv.Note, &inv.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, inv)
+	}
+	return out, nil
+}
+
+func (s *Store) CreateInvite(inv Invite) (*Invite, error) {
+	if inv.NetworkID == "" {
+		inv.NetworkID = "net-default"
+	}
+	if _, err := s.GetNetwork(inv.NetworkID); err != nil {
+		return nil, fmt.Errorf("network not found: %w", err)
+	}
+	if inv.MaxUses <= 0 {
+		inv.MaxUses = 1
+	}
+	if inv.Role == "" {
+		inv.Role = "visitor"
+	}
+	inv.ID = "inv-" + shortID()
+	inv.Code = fmt.Sprintf("PG-%s-%s", strings.ToUpper(randomHex(2)), strings.ToUpper(randomHex(2)))
+	inv.CreatedAt = time.Now().Unix()
+	if inv.ExpiresAt == 0 {
+		inv.ExpiresAt = time.Now().Add(7 * 24 * time.Hour).Unix()
+	}
+	_, err := s.db.Exec(`INSERT INTO invites(id, code, network_id, user_id, group_id, name_prefix, role, max_uses, used_count, node_ttl_hours, expires_at, note, created_at)
+		VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?)`,
+		inv.ID, inv.Code, inv.NetworkID, inv.UserID, inv.GroupID, strings.TrimSpace(inv.NamePrefix),
+		inv.Role, inv.MaxUses, inv.NodeTTLHours, inv.ExpiresAt, strings.TrimSpace(inv.Note), inv.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &inv, nil
+}
+
+func (s *Store) DeleteInvite(id string) error {
+	_, err := s.db.Exec(`DELETE FROM invites WHERE id=?`, id)
+	return err
+}
+
+// JoinWithInvite consumes an invite code, registers a new node with its locally-generated pubKey,
+// allocates an IP inside the network's custom CIDR, and returns the node + secret nodeToken.
+func (s *Store) JoinWithInvite(code, nodeName, pubKey, osName, arch, version, preferredIP string) (*Node, string, error) {
+	if _, err := protocol.DecodePubKey(pubKey); err != nil {
+		return nil, "", fmt.Errorf("invalid public key: %w", err)
+	}
+	code = strings.TrimSpace(strings.ToUpper(code))
+	var inv Invite
+	err := s.db.QueryRow(`SELECT id, code, network_id, user_id, group_id, name_prefix, role, max_uses, used_count, node_ttl_hours, expires_at
+		FROM invites WHERE UPPER(code)=?`, code).
+		Scan(&inv.ID, &inv.Code, &inv.NetworkID, &inv.UserID, &inv.GroupID, &inv.NamePrefix, &inv.Role, &inv.MaxUses, &inv.UsedCount, &inv.NodeTTLHours, &inv.ExpiresAt)
+	if err != nil {
+		return nil, "", errors.New("invalid invite code")
+	}
+	now := time.Now().Unix()
+	if inv.ExpiresAt > 0 && now > inv.ExpiresAt {
+		return nil, "", errors.New("invite code expired")
+	}
+	if inv.MaxUses > 0 && inv.UsedCount >= inv.MaxUses {
+		return nil, "", errors.New("invite code has reached max uses")
+	}
+
+	userID := inv.UserID
+	if userID == "" {
+		// Create a dedicated user entry for this invitee if none was pre-bound.
+		uname := strings.TrimSpace(nodeName)
+		if uname == "" {
+			uname = "user-" + shortID()
+		}
+		uname = sanitizeUsername(uname)
+		// Ensure uniqueness if same name joins twice.
+		var cnt int
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE username=?`, uname).Scan(&cnt)
+		if cnt > 0 {
+			uname = uname + "-" + shortID()[:4]
+		}
+		var gids []string
+		if inv.GroupID != "" {
+			gids = []string{inv.GroupID}
+		}
+		u, err := s.CreateUser(uname, nodeName, inv.Role, "通过邀请码 "+inv.Code+" 加入", gids)
+		if err != nil {
+			return nil, "", err
+		}
+		userID = u.ID
+	} else if inv.GroupID != "" {
+		_, _ = s.db.Exec(`INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES(?,?)`, userID, inv.GroupID)
+	}
+
+	finalName := strings.TrimSpace(nodeName)
+	if finalName == "" {
+		finalName = inv.NamePrefix + "-" + shortID()[:4]
+	} else if inv.NamePrefix != "" && !strings.HasPrefix(finalName, inv.NamePrefix) {
+		finalName = inv.NamePrefix + "-" + finalName
+	}
+
+	var expiresAt int64
+	if inv.NodeTTLHours > 0 {
+		expiresAt = time.Now().Add(time.Duration(inv.NodeTTLHours) * time.Hour).Unix()
+	}
+
+	node, token, err := s.CreateNode(inv.NetworkID, userID, finalName, inv.Role, pubKey, preferredIP, osName, arch, version, expiresAt)
+	if err != nil {
+		return nil, "", err
+	}
+	_, _ = s.db.Exec(`UPDATE invites SET used_count = used_count + 1 WHERE id=?`, inv.ID)
+	return node, token, nil
+}
+
+// CreateNode creates a node directly (used by admin API or invite enrollment).
+func (s *Store) CreateNode(networkID, userID, name, role, pubKey, preferredIP, osName, arch, version string, expiresAt int64) (*Node, string, error) {
+	if _, err := protocol.DecodePubKey(pubKey); err != nil {
+		return nil, "", err
+	}
+	netObj, err := s.GetNetwork(networkID)
+	if err != nil {
+		return nil, "", fmt.Errorf("network not found: %w", err)
+	}
+	usedIPs, err := s.usedIPsInNetwork(networkID)
+	if err != nil {
+		return nil, "", err
+	}
+	ip, err := cidr.Allocate(netObj.CIDR, usedIPs, preferredIP)
+	if err != nil {
+		return nil, "", err
+	}
+	if role == "" {
+		role = "member"
+	}
+	if strings.TrimSpace(name) == "" {
+		name = "node-" + shortID()[:4]
+	}
+
+	id := "node-" + shortID()
+	token := "pgn_" + randomHex(24)
+	now := time.Now().Unix()
+
+	_, err = s.db.Exec(`INSERT INTO nodes(id, network_id, user_id, name, role, overlay_ip, pub_key, node_token, os, arch, version, expires_at, created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, networkID, userID, strings.TrimSpace(name), role, ip, strings.TrimSpace(pubKey), token, osName, arch, version, expiresAt, now)
+	if err != nil {
+		return nil, "", err
+	}
+	s.BumpConfigVersion()
+	n, err := s.GetNode(id)
+	return n, token, err
+}
+
+func (s *Store) usedIPsInNetwork(networkID string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT overlay_ip FROM nodes WHERE network_id=?`, networkID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ips []string
+	for rows.Next() {
+		var ip string
+		if rows.Scan(&ip) == nil {
+			ips = append(ips, ip)
+		}
+	}
+	return ips, nil
+}
+
+func (s *Store) ListNodes(networkID string) ([]Node, error) {
+	q := `SELECT n.id, n.network_id, n.user_id, COALESCE(u.username,''), COALESCE(u.display_name,''),
+	             n.name, n.role, n.overlay_ip, n.pub_key, n.node_token, n.direct_endpoints_json,
+	             n.os, n.arch, n.version, n.mode, n.online, n.primary_path, n.avg_rtt_ms,
+	             n.tx_bytes, n.rx_bytes, n.peer_states_json, n.last_seen, n.expires_at, n.disabled, n.created_at
+	      FROM nodes n
+	      LEFT JOIN users u ON u.id = n.user_id`
+	var args []any
+	if networkID != "" {
+		q += ` WHERE n.network_id=?`
+		args = append(args, networkID)
+	}
+	q += ` ORDER BY n.created_at ASC`
+	userGroups := s.loadUserGroupNames()
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Node
+	for rows.Next() {
+		n, err := scanNode(rows, userGroups)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func (s *Store) GetNode(id string) (*Node, error) {
+	nodes, err := s.ListNodes("")
+	if err != nil {
+		return nil, err
+	}
+	for i := range nodes {
+		if nodes[i].ID == id {
+			return &nodes[i], nil
+		}
+	}
+	return nil, sql.ErrNoRows
+}
+
+func (s *Store) GetNodeByToken(token string) (*Node, error) {
+	var id string
+	if err := s.db.QueryRow(`SELECT id FROM nodes WHERE node_token=?`, strings.TrimSpace(token)).Scan(&id); err != nil {
+		return nil, err
+	}
+	return s.GetNode(id)
+}
+
+func (s *Store) UpdateNode(id, name, role, overlayIP string, disabled bool, expiresAt int64) (*Node, error) {
+	cur, err := s.GetNode(id)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(name) != "" {
+		cur.Name = strings.TrimSpace(name)
+	}
+	if role != "" {
+		cur.Role = role
+	}
+	if strings.TrimSpace(overlayIP) != "" && strings.TrimSpace(overlayIP) != cur.OverlayIP {
+		netObj, err := s.GetNetwork(cur.NetworkID)
+		if err != nil {
+			return nil, err
+		}
+		if !cidr.Contains(netObj.CIDR, overlayIP) {
+			return nil, fmt.Errorf("IP %s is outside network CIDR %s", overlayIP, netObj.CIDR)
+		}
+		cur.OverlayIP = strings.TrimSpace(overlayIP)
+	}
+	dis := 0
+	if disabled {
+		dis = 1
+	}
+	_, err = s.db.Exec(`UPDATE nodes SET name=?, role=?, overlay_ip=?, disabled=?, expires_at=? WHERE id=?`,
+		cur.Name, cur.Role, cur.OverlayIP, dis, expiresAt, id)
+	if err != nil {
+		return nil, err
+	}
+	s.BumpConfigVersion()
+	return s.GetNode(id)
+}
+
+func (s *Store) DeleteNode(id string) error {
+	_, err := s.db.Exec(`DELETE FROM nodes WHERE id=?`, id)
+	s.BumpConfigVersion()
+	return err
+}
+
+func (s *Store) UpdateNodeHeartbeat(nodeID string, hb protocol.NodeHeartbeat) (endpointsChanged bool, err error) {
+	epJSON, _ := json.Marshal(hb.DirectEndpoints)
+	psJSON, _ := json.Marshal(hb.PeerStates)
+	var oldEP string
+	_ = s.db.QueryRow(`SELECT direct_endpoints_json FROM nodes WHERE id=?`, nodeID).Scan(&oldEP)
+	endpointsChanged = oldEP != string(epJSON)
+
+	_, err = s.db.Exec(`UPDATE nodes SET direct_endpoints_json=?, os=CASE WHEN ?!='' THEN ? ELSE os END,
+		arch=CASE WHEN ?!='' THEN ? ELSE arch END, version=CASE WHEN ?!='' THEN ? ELSE version END,
+		mode=CASE WHEN ?!='' THEN ? ELSE mode END, online=1, primary_path=?, avg_rtt_ms=?,
+		tx_bytes=?, rx_bytes=?, peer_states_json=?, last_seen=? WHERE id=?`,
+		string(epJSON), hb.OS, hb.OS, hb.Arch, hb.Arch, hb.Version, hb.Version, hb.Mode, hb.Mode,
+		hb.PrimaryPath, hb.AvgRTTMs, hb.TxBytes, hb.RxBytes, string(psJSON), time.Now().Unix(), nodeID)
+	if endpointsChanged {
+		s.BumpConfigVersion()
+	}
+	return endpointsChanged, err
+}
+
+func (s *Store) SetNodeOnline(nodeID string, online bool) error {
+	v := 0
+	path := protocol.PathNone
+	if online {
+		v = 1
+		_, err := s.db.Exec(`UPDATE nodes SET online=1, last_seen=? WHERE id=?`, time.Now().Unix(), nodeID)
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE nodes SET online=?, primary_path=?, last_seen=? WHERE id=?`, v, path, time.Now().Unix(), nodeID)
+	return err
+}
+
+func (s *Store) ResetAllNodesOffline() {
+	_, _ = s.db.Exec(`UPDATE nodes SET online=0, primary_path='offline'`)
+}
+
+// ACL Rules
+
+func (s *Store) ListACLRules(networkID string) ([]ACLRule, error) {
+	q := `SELECT id, network_id, name, priority, enabled, action, src_type, src_id, dst_type, dst_id, protocols, ports, note, expires_at, created_at FROM acl_rules`
+	var args []any
+	if networkID != "" {
+		q += ` WHERE network_id=?`
+		args = append(args, networkID)
+	}
+	q += ` ORDER BY priority ASC, created_at ASC`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ACLRule
+	for rows.Next() {
+		var r ACLRule
+		var en int
+		if err := rows.Scan(&r.ID, &r.NetworkID, &r.Name, &r.Priority, &en, &r.Action,
+			&r.SrcType, &r.SrcID, &r.DstType, &r.DstID, &r.Protocols, &r.Ports, &r.Note, &r.ExpiresAt, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		r.Enabled = en != 0
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (s *Store) CreateACLRule(r ACLRule) (*ACLRule, error) {
+	if r.NetworkID == "" {
+		r.NetworkID = "net-default"
+	}
+	if strings.TrimSpace(r.Name) == "" {
+		return nil, errors.New("rule name required")
+	}
+	if r.Action != "allow" && r.Action != "deny" {
+		r.Action = "allow"
+	}
+	if r.Ports == "" {
+		r.Ports = "*"
+	}
+	if _, err := protocol.ParsePortRanges(r.Ports); err != nil {
+		return nil, err
+	}
+	if r.Protocols == "" {
+		r.Protocols = "all"
+	}
+	if r.Priority <= 0 {
+		r.Priority = 100
+	}
+	r.ID = "acl-" + shortID()
+	r.CreatedAt = time.Now().Unix()
+	en := 0
+	if r.Enabled {
+		en = 1
+	}
+	_, err := s.db.Exec(`INSERT INTO acl_rules(id, network_id, name, priority, enabled, action, src_type, src_id, dst_type, dst_id, protocols, ports, note, expires_at, created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.ID, r.NetworkID, strings.TrimSpace(r.Name), r.Priority, en, r.Action,
+		r.SrcType, r.SrcID, r.DstType, r.DstID, r.Protocols, r.Ports, strings.TrimSpace(r.Note), r.ExpiresAt, r.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	s.BumpConfigVersion()
+	return &r, nil
+}
+
+func (s *Store) UpdateACLRule(r ACLRule) (*ACLRule, error) {
+	if r.Ports == "" {
+		r.Ports = "*"
+	}
+	if _, err := protocol.ParsePortRanges(r.Ports); err != nil {
+		return nil, err
+	}
+	en := 0
+	if r.Enabled {
+		en = 1
+	}
+	_, err := s.db.Exec(`UPDATE acl_rules SET name=?, priority=?, enabled=?, action=?, src_type=?, src_id=?, dst_type=?, dst_id=?, protocols=?, ports=?, note=?, expires_at=? WHERE id=?`,
+		strings.TrimSpace(r.Name), r.Priority, en, r.Action, r.SrcType, r.SrcID, r.DstType, r.DstID,
+		r.Protocols, r.Ports, strings.TrimSpace(r.Note), r.ExpiresAt, r.ID)
+	if err != nil {
+		return nil, err
+	}
+	s.BumpConfigVersion()
+	return &r, nil
+}
+
+func (s *Store) DeleteACLRule(id string) error {
+	_, err := s.db.Exec(`DELETE FROM acl_rules WHERE id=?`, id)
+	s.BumpConfigVersion()
+	return err
+}
+
+// CompileNodeBundle compiles the least-privilege peer list, concrete inbound ACL rules,
+// active relays, and a fresh HMAC-signed relay ticket for a single node.
+func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, error) {
+	target, err := s.GetNode(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	if target.Disabled || (target.ExpiresAt > 0 && now.Unix() > target.ExpiresAt) {
+		return nil, errors.New("node is disabled or expired")
+	}
+
+	netObj, err := s.GetNetwork(target.NetworkID)
+	if err != nil {
+		return nil, err
+	}
+	allNodes, err := s.ListNodes(target.NetworkID)
+	if err != nil {
+		return nil, err
+	}
+	rules, err := s.ListACLRules(target.NetworkID)
+	if err != nil {
+		return nil, err
+	}
+	relays, err := s.ListRelays()
+	if err != nil {
+		return nil, err
+	}
+
+	userGroupIDs := s.loadUserGroupIDs()
+	activeNodes := make([]Node, 0, len(allNodes))
+	for _, n := range allNodes {
+		if n.Disabled || (n.ExpiresAt > 0 && now.Unix() > n.ExpiresAt) {
+			continue
+		}
+		activeNodes = append(activeNodes, n)
+	}
+
+	// Filter enabled & non-expired ACL rules.
+	activeRules := make([]ACLRule, 0, len(rules))
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		if r.ExpiresAt > 0 && now.Unix() > r.ExpiresAt {
+			continue
+		}
+		activeRules = append(activeRules, r)
+	}
+
+	// 1. Compile concrete inbound rules for target.
+	var inbound []protocol.CompiledRule
+	for _, r := range activeRules {
+		if !matchSelector(r.DstType, r.DstID, *target, userGroupIDs) {
+			continue
+		}
+		portRanges, err := protocol.ParsePortRanges(r.Ports)
+		if err != nil {
+			continue
+		}
+		protos := splitCSV(r.Protocols)
+		for _, src := range activeNodes {
+			if src.ID == target.ID {
+				continue
+			}
+			if !matchSelector(r.SrcType, r.SrcID, src, userGroupIDs) {
+				continue
+			}
+			inbound = append(inbound, protocol.CompiledRule{
+				RuleID:     r.ID,
+				RuleName:   r.Name,
+				Priority:   r.Priority,
+				Action:     r.Action,
+				SrcNodeID:  src.ID,
+				SrcName:    src.Name,
+				SrcIP:      src.OverlayIP,
+				Protocols:  protos,
+				PortRanges: portRanges,
+			})
+		}
+	}
+
+	// 2. Least-privilege peer visibility: include peer P only if target->P or P->target is allowed.
+	var visiblePeers []protocol.PeerInfo
+	for _, peer := range activeNodes {
+		if peer.ID == target.ID {
+			continue
+		}
+		outPorts := allowedSummary(*target, peer, activeRules, netObj.DefaultAction, userGroupIDs)
+		inPorts := allowedSummary(peer, *target, activeRules, netObj.DefaultAction, userGroupIDs)
+		if outPorts == "" && inPorts == "" {
+			continue
+		}
+		visiblePeers = append(visiblePeers, protocol.PeerInfo{
+			NodeID:          peer.ID,
+			Name:            peer.Name,
+			UserID:          peer.UserID,
+			Username:        peer.Username,
+			Groups:          peer.GroupNames,
+			OverlayIP:       peer.OverlayIP,
+			PubKey:          peer.PubKey,
+			DirectEndpoints: peer.DirectEndpoints,
+			Online:          peer.Online,
+			OS:              peer.OS,
+			Role:            peer.Role,
+			AllowedPorts:    outPorts,
+		})
+	}
+
+	enabledRelays := make([]protocol.RelayInfo, 0, len(relays))
+	for _, r := range relays {
+		if r.Enabled {
+			enabledRelays = append(enabledRelays, r)
+		}
+	}
+	sort.Slice(enabledRelays, func(i, j int) bool { return enabledRelays[i].Priority < enabledRelays[j].Priority })
+
+	ticket := protocol.RelayTicket{
+		NodeID:    target.ID,
+		PubKey:    target.PubKey,
+		NetworkID: target.NetworkID,
+		ExpiresAt: now.Add(24 * time.Hour).Unix(),
+	}
+	ticket.Sign(s.RelaySecret())
+
+	return &protocol.NodeConfigBundle{
+		ConfigVersion: s.ConfigVersion(),
+		GeneratedAt:   now.Unix(),
+		NetworkID:     netObj.ID,
+		NetworkName:   netObj.Name,
+		NetworkCIDR:   netObj.CIDR,
+		NodeID:        target.ID,
+		NodeName:      target.Name,
+		OverlayIP:     target.OverlayIP,
+		Role:          target.Role,
+		DefaultAction: netObj.DefaultAction,
+		Peers:         visiblePeers,
+		InboundRules:  inbound,
+		Relays:        enabledRelays,
+		RelayTicket:   ticket,
+	}, nil
+}
+
+func matchSelector(selType, selID string, node Node, userGroupIDs map[string][]string) bool {
+	switch selType {
+	case "all", "*":
+		return true
+	case "node":
+		return node.ID == selID
+	case "user":
+		return node.UserID == selID
+	case "group":
+		for _, gid := range userGroupIDs[node.UserID] {
+			if gid == selID {
+				return true
+			}
+		}
+		// Also treat role="server" as belonging to grp-servers for convenience.
+		if selID == "grp-servers" && node.Role == "server" {
+			return true
+		}
+		if selID == "grp-admins" && node.Role == "admin" {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func allowedSummary(src, dst Node, rules []ACLRule, defaultAction string, userGroupIDs map[string][]string) string {
+	var parts []string
+	for _, r := range rules {
+		if !matchSelector(r.SrcType, r.SrcID, src, userGroupIDs) {
+			continue
+		}
+		if !matchSelector(r.DstType, r.DstID, dst, userGroupIDs) {
+			continue
+		}
+		if r.Action == "deny" && (r.Ports == "*" || r.Ports == "") && (r.Protocols == "all" || r.Protocols == "*") {
+			// Full deny before any allow stops access.
+			if len(parts) == 0 {
+				return ""
+			}
+			break
+		}
+		if r.Action == "allow" {
+			if r.Ports == "*" || r.Ports == "" {
+				return "*"
+			}
+			parts = append(parts, r.Ports)
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, ",")
+	}
+	if defaultAction == "allow" {
+		return "*"
+	}
+	return ""
+}
+
+// Flow Audit Logs
+
+func (s *Store) UpsertFlowEvents(networkID string, events []protocol.FlowEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`INSERT INTO flow_logs(
+		flow_key, network_id, src_node_id, src_name, src_ip, dst_node_id, dst_name, dst_ip,
+		protocol, dst_port, action, rule_name, path_type, bytes_tx, bytes_rx, packets, started_at, last_seen, active
+	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	ON CONFLICT(flow_key) DO UPDATE SET
+		src_name=excluded.src_name, dst_name=excluded.dst_name,
+		action=excluded.action, rule_name=excluded.rule_name, path_type=excluded.path_type,
+		bytes_tx=MAX(flow_logs.bytes_tx, excluded.bytes_tx),
+		bytes_rx=MAX(flow_logs.bytes_rx, excluded.bytes_rx),
+		packets=MAX(flow_logs.packets, excluded.packets),
+		last_seen=MAX(flow_logs.last_seen, excluded.last_seen),
+		active=excluded.active`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, ev := range events {
+		act := 0
+		if ev.Active {
+			act = 1
+		}
+		if _, err := stmt.Exec(
+			ev.FlowKey, networkID, ev.SrcNodeID, ev.SrcName, ev.SrcIP, ev.DstNodeID, ev.DstName, ev.DstIP,
+			ev.Protocol, ev.DstPort, ev.Action, ev.RuleName, ev.PathType, ev.BytesTx, ev.BytesRx, ev.Packets,
+			ev.StartedAt, ev.LastSeen, act,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListFlowEvents(f FlowFilter) ([]protocol.FlowEvent, error) {
+	q := `SELECT flow_key, src_node_id, src_name, src_ip, dst_node_id, dst_name, dst_ip,
+	             protocol, dst_port, action, rule_name, path_type, bytes_tx, bytes_rx, packets,
+	             started_at, last_seen, active
+	      FROM flow_logs WHERE 1=1`
+	var args []any
+	if f.NetworkID != "" {
+		q += ` AND network_id=?`
+		args = append(args, f.NetworkID)
+	}
+	if f.Active != nil {
+		v := 0
+		if *f.Active {
+			v = 1
+		}
+		q += ` AND active=?`
+		args = append(args, v)
+	}
+	if f.Action != "" {
+		q += ` AND action=?`
+		args = append(args, f.Action)
+	}
+	if qStr := strings.TrimSpace(f.Query); qStr != "" {
+		like := "%" + qStr + "%"
+		q += ` AND (src_name LIKE ? OR dst_name LIKE ? OR src_ip LIKE ? OR dst_ip LIKE ? OR rule_name LIKE ? OR CAST(dst_port AS TEXT) LIKE ?)`
+		args = append(args, like, like, like, like, like, like)
+	}
+	limit := f.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	q += fmt.Sprintf(` ORDER BY active DESC, last_seen DESC LIMIT %d`, limit)
+
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.FlowEvent
+	for rows.Next() {
+		var ev protocol.FlowEvent
+		var act int
+		if err := rows.Scan(&ev.FlowKey, &ev.SrcNodeID, &ev.SrcName, &ev.SrcIP, &ev.DstNodeID, &ev.DstName, &ev.DstIP,
+			&ev.Protocol, &ev.DstPort, &ev.Action, &ev.RuleName, &ev.PathType, &ev.BytesTx, &ev.BytesRx, &ev.Packets,
+			&ev.StartedAt, &ev.LastSeen, &act); err != nil {
+			return nil, err
+		}
+		ev.Active = act != 0
+		out = append(out, ev)
+	}
+	return out, nil
+}
+
+func (s *Store) PruneOldFlows(retentionDays int) {
+	if retentionDays <= 0 {
+		retentionDays = 30
+	}
+	cutoff := time.Now().Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
+	_, _ = s.db.Exec(`DELETE FROM flow_logs WHERE active=0 AND last_seen < ?`, cutoff)
+	// Also mark stale active flows (>5 min without heartbeat) inactive.
+	stale := time.Now().Add(-5 * time.Minute).Unix()
+	_, _ = s.db.Exec(`UPDATE flow_logs SET active=0 WHERE active=1 AND last_seen < ?`, stale)
+}
+
+// Helpers
+
+func (s *Store) loadUserGroupIDs() map[string][]string {
+	m := map[string][]string{}
+	rows, err := s.db.Query(`SELECT user_id, group_id FROM user_groups`)
+	if err != nil {
+		return m
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid, gid string
+		if rows.Scan(&uid, &gid) == nil {
+			m[uid] = append(m[uid], gid)
+		}
+	}
+	return m
+}
+
+func (s *Store) loadUserGroupNames() map[string][]string {
+	m := map[string][]string{}
+	rows, err := s.db.Query(`SELECT ug.user_id, g.name FROM user_groups ug JOIN groups g ON g.id = ug.group_id`)
+	if err != nil {
+		return m
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid, gname string
+		if rows.Scan(&uid, &gname) == nil {
+			m[uid] = append(m[uid], gname)
+		}
+	}
+	return m
+}
+
+func scanNode(rows *sql.Rows, userGroups map[string][]string) (Node, error) {
+	var n Node
+	var epJSON, psJSON string
+	var online, disabled int
+	err := rows.Scan(
+		&n.ID, &n.NetworkID, &n.UserID, &n.Username, &n.DisplayName,
+		&n.Name, &n.Role, &n.OverlayIP, &n.PubKey, &n.NodeToken, &epJSON,
+		&n.OS, &n.Arch, &n.Version, &n.Mode, &online, &n.PrimaryPath, &n.AvgRTTMs,
+		&n.TxBytes, &n.RxBytes, &psJSON, &n.LastSeen, &n.ExpiresAt, &disabled, &n.CreatedAt,
+	)
+	if err != nil {
+		return n, err
+	}
+	n.Online = online != 0
+	n.Disabled = disabled != 0
+	_ = json.Unmarshal([]byte(epJSON), &n.DirectEndpoints)
+	if n.DirectEndpoints == nil {
+		n.DirectEndpoints = []string{}
+	}
+	_ = json.Unmarshal([]byte(psJSON), &n.PeerStates)
+	if n.PeerStates == nil {
+		n.PeerStates = []protocol.PeerPathState{}
+	}
+	n.GroupNames = userGroups[n.UserID]
+	if n.GroupNames == nil {
+		n.GroupNames = []string{}
+	}
+	return n, nil
+}
+
+func splitCSV(s string) []string {
+	parts := strings.Split(s, ",")
+	var out []string
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func sanitizeUsername(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "user"
+	}
+	return b.String()
+}
+
+func shortID() string {
+	return strings.ReplaceAll(uuid.New().String(), "-", "")[:10]
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
