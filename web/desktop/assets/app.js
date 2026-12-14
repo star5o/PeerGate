@@ -3,6 +3,11 @@
   const views = { overview: '概览', peers: '节点', flows: '连接审计', routing: '选路与中继', join: '入网绑定' };
   let lastStatus = null;
 
+  // Detect macOS desktop window to reserve traffic-light safe area
+  if (/Mac/i.test(navigator.platform || navigator.userAgent)) {
+    document.documentElement.classList.add('is-mac');
+  }
+
   // Theme toggle
   const savedTheme = localStorage.getItem('pg_desktop_theme');
   if (savedTheme) document.documentElement.setAttribute('data-theme', savedTheme);
@@ -174,11 +179,20 @@
   $('heroIP').addEventListener('click', () => copyText($('heroIP').textContent));
 
   $('toggleBtn').addEventListener('click', async () => {
+    const btn = $('toggleBtn');
+    const starting = !lastStatus?.running;
+    btn.disabled = true;
+    if (starting) btn.textContent = '连接中…';
     try {
-      const st = await api(lastStatus?.running ? '/api/down' : '/api/up', 'POST');
+      const st = await api(starting ? '/api/up' : '/api/down', 'POST');
       render(st);
       showToast(st.running ? '隧道已启动' : '隧道已断开');
-    } catch (err) { showToast(err.message); }
+    } catch (err) {
+      showToast(err.message);
+      if (lastStatus) render(lastStatus);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   $('probeBtn').addEventListener('click', async () => {

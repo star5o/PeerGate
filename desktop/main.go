@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"flag"
 	"io"
@@ -12,14 +13,19 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/star5o/peergate/pkg/engine"
 	"github.com/star5o/peergate/pkg/localapi"
 	"github.com/star5o/peergate/pkg/protocol"
+	desktopassets "github.com/star5o/peergate/web/desktop"
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
+
+//go:embed tray_icon.png
+var trayIconPNG []byte
 
 func main() {
 	daemonURLRaw := flag.String("daemon-url", envOr("PEERGATE_LOCAL_API", "http://127.0.0.1:31090"), "Existing peergate daemon loopback API URL")
@@ -48,6 +54,8 @@ func main() {
 		modeAction  func(string)
 	)
 
+	wailsAssets := application.BundledAssetFileServer(desktopassets.AssetsFS())
+
 	if embeddedMode {
 		log.Printf("PeerGate Desktop starting in embedded engine mode (privileged=%v)", isPrivileged())
 		eng = engine.New(engine.Options{
@@ -61,10 +69,17 @@ func main() {
 		}
 
 		localSrv := localapi.New(eng)
-		uiHandler = localSrv.Handler()
+		apiHandler := localSrv.Handler()
+		uiHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				apiHandler.ServeHTTP(w, r)
+				return
+			}
+			wailsAssets.ServeHTTP(w, r)
+		})
 		// Expose loopback local API so `peergate` CLI commands control the embedded desktop app seamlessly.
 		go func() {
-			if err := http.ListenAndServe("127.0.0.1:31090", localSrv.Handler()); err != nil {
+			if err := http.ListenAndServe("127.0.0.1:31090", apiHandler); err != nil {
 				log.Printf("local loopback API listener note: %v", err)
 			}
 		}()
@@ -74,8 +89,16 @@ func main() {
 		modeAction = func(m string) { _ = eng.SetMode(m) }
 	} else {
 		log.Printf("PeerGate Desktop starting in attached daemon-proxy mode (target=%s)", daemonURL)
-		uiHandler = newAttachedHandler(daemonURL, *statePath)
-		startAction = func() { _ = postDaemon(daemonURL+"/api/up", nil) }
+		uiHandler = newAttachedHandler(daemonURL, *statePath, wailsAssets)
+		startAction = func() {
+			if !daemonAlive(daemonURL) {
+				if err := ensureDaemonInstalled(daemonURL, *statePath); err != nil {
+					log.Printf("elevated service install failed: %v", err)
+					return
+				}
+			}
+			_ = postDaemon(daemonURL+"/api/up", nil)
+		}
 		stopAction = func() { _ = postDaemon(daemonURL+"/api/down", nil) }
 		modeAction = func(m string) {
 			b, _ := json.Marshal(map[string]string{"mode": m})
@@ -108,7 +131,12 @@ func main() {
 
 	// System Tray / Menu Bar quick controls
 	tray := app.SystemTray.New()
-	tray.SetLabel("PG")
+	if runtime.GOOS == "darwin" {
+		tray.SetTemplateIcon(trayIconPNG)
+	} else {
+		tray.SetIcon(trayIconPNG)
+	}
+	tray.SetTooltip("PeerGate")
 	menu := app.NewMenu()
 	menu.Add("打开 PeerGate").OnClick(func(_ *application.Context) {
 		win.Show()
@@ -159,12 +187,11 @@ func main() {
 	}
 }
 
-func newAttachedHandler(daemonURL, statePath string) http.Handler {
+func newAttachedHandler(daemonURL, statePath string, assets http.Handler) http.Handler {
 	target, err := url.Parse(daemonURL)
 	if err != nil {
 		log.Fatalf("invalid --daemon-url %q: %v", daemonURL, err)
 	}
-	assets := localapi.AssetsHandler()
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.Transport = &http.Transport{
 		DialContext: (&net.Dialer{
@@ -174,7 +201,7 @@ func newAttachedHandler(daemonURL, statePath string) http.Handler {
 		ResponseHeaderTimeout: 15 * time.Second,
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, _ error) {
-		handleOfflineAPI(w, r, statePath)
+		handleOfflineAPI(w, r, daemonURL, statePath)
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -186,13 +213,30 @@ func newAttachedHandler(daemonURL, statePath string) http.Handler {
 	})
 }
 
-func handleOfflineAPI(w http.ResponseWriter, r *http.Request, statePath string) {
+func handleOfflineAPI(w http.ResponseWriter, r *http.Request, daemonURL, statePath string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/status":
 		snap := engine.New(engine.Options{StatePath: statePath}).Status()
 		snap.Running = false
 		snap.LastError = daemonHint()
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(snap)
+
+	case r.Method == http.MethodPost && (r.URL.Path == "/api/up" || r.URL.Path == "/api/service/install"):
+		if err := ensureDaemonInstalled(daemonURL, statePath); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		// Trigger tunnel start on the newly running elevated daemon (best-effort if already auto-started).
+		_ = postDaemon(daemonURL+"/api/up", nil)
+		if body, ok := getDaemonRaw(daemonURL + "/api/status"); ok {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+		snap := engine.New(engine.Options{StatePath: statePath}).Status()
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(snap)
 
@@ -206,6 +250,7 @@ func handleOfflineAPI(w http.ResponseWriter, r *http.Request, statePath string) 
 			Code        string `json:"code"`
 			Name        string `json:"name"`
 			PreferredIP string `json:"preferred_ip"`
+			AutoStart   bool   `json:"auto_start"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -218,6 +263,23 @@ func handleOfflineAPI(w http.ResponseWriter, r *http.Request, statePath string) 
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
+		}
+		if req.AutoStart {
+			if err := ensureDaemonInstalled(daemonURL, statePath); err == nil {
+				_ = postDaemon(daemonURL+"/api/up", nil)
+				if body, ok := getDaemonRaw(daemonURL + "/api/status"); ok {
+					var liveSnap engine.StatusSnapshot
+					if json.Unmarshal(body, &liveSnap) == nil {
+						w.WriteHeader(http.StatusOK)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"joined": true,
+							"config": bundle,
+							"status": liveSnap,
+						})
+						return
+					}
+				}
+			}
 		}
 		snap := eng.Status()
 		snap.LastError = daemonHint()
@@ -253,6 +315,37 @@ func handleOfflineAPI(w http.ResponseWriter, r *http.Request, statePath string) 
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": daemonHint()})
 	}
+}
+
+func ensureDaemonInstalled(daemonURL, statePath string) error {
+	if daemonAlive(daemonURL) {
+		return nil
+	}
+	if err := installSystemService(statePath); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if daemonAlive(daemonURL) {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return nil
+}
+
+func getDaemonRaw(endpoint string) ([]byte, bool) {
+	c := &http.Client{Timeout: 2 * time.Second}
+	resp, err := c.Get(endpoint)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	return b, err == nil
 }
 
 func daemonAlive(apiAddr string) bool {

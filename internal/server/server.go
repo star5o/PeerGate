@@ -24,7 +24,7 @@ import (
 	"github.com/star5o/peergate/pkg/protocol"
 )
 
-const Version = "0.2.1"
+const Version = "0.2.2"
 
 type nodeConn struct {
 	nodeID    string

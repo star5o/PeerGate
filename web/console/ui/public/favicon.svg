@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F121D"/>
+      <stop offset="55%" stop-color="#141B2D"/>
+      <stop offset="100%" stop-color="#0E2028"/>
+    </linearGradient>
+    <linearGradient id="arch" x1="25%" y1="0%" x2="75%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="bridge" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="url(#bg)"/>
+  <path d="M 316 740 V 456 A 196 196 0 0 1 708 456 V 740" fill="none" stroke="url(#arch)" stroke-width="76" stroke-linecap="round"/>
+  <path d="M 190 594 Q 512 374 834 594" fill="none" stroke="url(#bridge)" stroke-width="46" stroke-linecap="round"/>
+  <circle cx="190" cy="594" r="56" fill="#FFFFFF"/>
+  <circle cx="190" cy="594" r="34" fill="#6366F1"/>
+  <circle cx="834" cy="594" r="56" fill="#FFFFFF"/>
+  <circle cx="834" cy="594" r="34" fill="#10B981"/>
+</svg>

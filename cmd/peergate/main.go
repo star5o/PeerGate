@@ -419,12 +419,17 @@ func cmdService(args []string) {
 	port := fs.Uint("port", protocol.DefaultDirectUDPPort, "Direct LAN UDP port")
 	advRoutes := fs.String("advertise-routes", "", "Comma-separated private LAN CIDRs to advertise")
 	manageHosts := fs.Bool("hosts", true, "Manage # PeerGate block in OS hosts file")
+	migrateFrom := fs.String("migrate-from", "", "Optional user state.json path to migrate into the system service state")
 	_ = fs.Parse(args[1:])
 
 	switch sub {
 	case "install":
-		// If the invoking user (e.g. under sudo) already ran `peergate join`, migrate their state.json cleanly.
-		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && runtime.GOOS != "windows" {
+		// If the invoking user already ran `peergate join` (via --migrate-from or sudo), migrate their state.json cleanly.
+		if strings.TrimSpace(*migrateFrom) != "" {
+			if service.MigrateUserStateIfNeeded(*statePath, strings.TrimSpace(*migrateFrom)) {
+				fmt.Printf("Migrated existing enrollment state from %s -> %s\n", strings.TrimSpace(*migrateFrom), *statePath)
+			}
+		} else if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && runtime.GOOS != "windows" {
 			var src string
 			if runtime.GOOS == "darwin" {
 				src = "/Users/" + sudoUser + "/Library/Application Support/peergate/state.json"

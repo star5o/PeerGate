@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F121D"/>
+      <stop offset="55%" stop-color="#141B2D"/>
+      <stop offset="100%" stop-color="#0E2028"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="32%" r="58%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#10B981" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0F121D" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arch" x1="25%" y1="0%" x2="75%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#E2E8F0"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="bridge" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.18"/>
+    </linearGradient>
+    <filter id="bridgeGlow" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="16" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded squircle tile -->
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="url(#bg)"/>
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="url(#glow)"/>
+  <rect x="38" y="38" width="948" height="948" rx="214" fill="none" stroke="url(#rim)" stroke-width="6"/>
+
+  <!-- Subtle inner gate shadow base -->
+  <path d="M 316 744 V 460 A 196 196 0 0 1 708 460 V 744" fill="none" stroke="#000000" stroke-opacity="0.32" stroke-width="88" stroke-linecap="round"/>
+
+  <!-- Minimalist Gate Arch -->
+  <path d="M 316 740 V 456 A 196 196 0 0 1 708 456 V 740" fill="none" stroke="url(#arch)" stroke-width="76" stroke-linecap="round"/>
+
+  <!-- Direct peer-to-peer arc sweeping through the gate -->
+  <path d="M 190 594 Q 512 374 834 594" fill="none" stroke="url(#bridge)" stroke-width="46" stroke-linecap="round" filter="url(#bridgeGlow)"/>
+  <path d="M 190 594 Q 512 374 834 594" fill="none" stroke="#FFFFFF" stroke-opacity="0.38" stroke-width="10" stroke-linecap="round"/>
+
+  <!-- Left Peer Node (Indigo) -->
+  <circle cx="190" cy="594" r="66" fill="#0F121D"/>
+  <circle cx="190" cy="594" r="54" fill="#FFFFFF"/>
+  <circle cx="190" cy="594" r="34" fill="#6366F1"/>
+
+  <!-- Right Peer Node (Emerald) -->
+  <circle cx="834" cy="594" r="66" fill="#0F121D"/>
+  <circle cx="834" cy="594" r="54" fill="#FFFFFF"/>
+  <circle cx="834" cy="594" r="34" fill="#10B981"/>
+</svg>

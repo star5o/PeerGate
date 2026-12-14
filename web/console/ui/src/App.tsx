@@ -35,6 +35,7 @@ import {
 import { CommandPalette } from './components/CommandPalette';
 import { FloatingDock, TabKey } from './components/FloatingDock';
 import { MemberPortal } from './components/MemberPortal';
+import { PeerGateLogo } from './components/PeerGateLogo';
 import { QRCodeModal } from './components/QRCodeModal';
 
 function PathBadge({ path }: { path: string }) {
@@ -279,9 +280,7 @@ export default function App() {
       <div className="min-h-screen flex items-center justify-center bg-background p-4">
         <form onSubmit={handleLogin} className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-xs space-y-3">
           <div className="flex items-center gap-2.5 mb-2">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-              <Shield className="h-5 w-5" />
-            </div>
+            <PeerGateLogo className="h-9 w-9 shrink-0 shadow-sm" />
             <div>
               <h1 className="text-base font-semibold">PeerGate Console</h1>
               <p className="text-xs text-muted-foreground">零信任私有组网控制面 · 多用户门户</p>
@@ -343,9 +342,7 @@ export default function App() {
         {/* WorkBuddy-style clean top utility bar */}
         <header className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-              <Shield className="h-4 w-4" />
-            </div>
+            <PeerGateLogo className="h-8 w-8 shrink-0 shadow-sm" />
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-sm font-semibold tracking-tight">PeerGate</span>
@@ -354,7 +351,7 @@ export default function App() {
                 </span>
               </div>
               <p className="text-xs text-muted-foreground">
-                {publicURL} · v{overview?.version || '0.2.1'} · {currentUser?.username || 'admin'} ({currentUser?.role || 'owner'})
+                {publicURL} · v{overview?.version || '0.2.2'} · {currentUser?.username || 'admin'} ({currentUser?.role || 'owner'})
               </p>
             </div>
           </div>
