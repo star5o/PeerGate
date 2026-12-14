@@ -1,0 +1,17 @@
+services:
+  peergate-relay:
+    image: ghcr.io/star5o/peergate:latest
+    container_name: peergate-relay
+    restart: unless-stopped
+    entrypoint: ["peergate-relay"]
+    ports:
+      - "31820:31820/udp"
+      - "31443:31443/tcp"
+    environment:
+      - PEERGATE_RELAY_UDP=:31820
+      - PEERGATE_RELAY_WSS=:31443
+      - PEERGATE_RELAY_DATA=/data
+      - PEERGATE_RELAY_HOSTS=${PEERGATE_RELAY_HOSTS:?set your relay public IP or domain}
+      - PEERGATE_RELAY_SECRET=${PEERGATE_RELAY_SECRET:?copy from Control Plane -> Relays}
+    volumes:
+      - ./relay-data:/data

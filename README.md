@@ -34,19 +34,41 @@ make test
 make build
 ```
 
-### 2. 部署控制面 (`peergate-server`)
+### 2. Docker 一键部署（推荐，GHCR 多架构镜像 `linux/amd64` + `linux/arm64`）
+
+单一镜像 `ghcr.io/star5o/peergate:latest` 内置控制面、边缘中继与 Linux 客户端三套组件：
+
+- **控制面 (`peergate-server`)**：
+  ```bash
+  PEERGATE_PUBLIC_URL=https://pg.example.com docker compose pull && docker compose up -d
+  ```
+  在反向代理（Nginx / Caddy 等）中将 `https://pg.example.com` 反代至 `http://127.0.0.1:31080` 并开启 WebSocket。首次启动会自动在 `./data/admin.password` 生成管理员初始密码（`0600`）。
+
+- **边缘中继 (`peergate-relay`)**：
+  从控制台「中继」页复制 `relay_secret` 后运行：
+  ```bash
+  PEERGATE_RELAY_HOSTS=<RELAY_PUBLIC_IP> \
+  PEERGATE_RELAY_SECRET=<relay-secret> \
+  docker compose -f deploy/docker-compose.relay.yml up -d
+  docker logs peergate-relay   # 复制输出中的 TLS SHA-256 指纹填入控制台
+  ```
+
+- **Linux 宿主机客户端 (`peergate`)**（需 `--network=host` + `NET_ADMIN` + `/dev/net/tun`）：
+  ```bash
+  PEERGATE_SERVER_URL=https://pg.example.com \
+  PEERGATE_INVITE_CODE=PG-XXXX-XXXX \
+  PEERGATE_NODE_NAME=gpu-01 \
+  docker compose -f deploy/docker-compose.client.yml up -d
+  # 随时查看状态：
+  docker exec peergate-client peergate status
+  ```
+
+### 3. 脚本 / 二进制部署（可选）
 ```bash
 chmod +x deploy/deploy-server.sh deploy/deploy-relay.sh
 ./deploy/deploy-server.sh <control-ssh-host> https://pg.example.com
-```
-在反向代理（Nginx / Caddy 等）中将 `https://pg.example.com` 反向代理至 `http://127.0.0.1:31080` 并开启 WebSocket 支持。首次启动会自动在 `./data/admin.password` 生成管理员初始密码（权限 `0600`）。
-
-### 3. 部署无状态边缘中继 (`peergate-relay`，可选按需扩展多节点)
-从 Web 控制台「中继」页复制 `relay_secret` 后执行：
-```bash
 PEERGATE_RELAY_SECRET="<relay-secret>" ./deploy/deploy-relay.sh <relay-ssh-host> <RELAY_PUBLIC_IP>
 ```
-将输出日志中的 `TLS SHA-256 fingerprint` 填入控制台「中继」页即可全网热生效。
 
 ### 4. 客户端接入（CLI / 桌面端 / Android）
 在控制台「成员与邀请」生成邀请码（`PG-XXXX-XXXX`）与二维码：

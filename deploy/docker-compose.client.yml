@@ -1,0 +1,24 @@
+services:
+  peergate-client:
+    image: ghcr.io/star5o/peergate:latest
+    container_name: peergate-client
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/peergate-client-entrypoint.sh"]
+    # host networking exposes the pg0 TUN interface directly to the Linux host
+    # and allows direct LAN endpoint discovery.
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      # Used only on first boot (skipped once /root/.peergate/state.json exists)
+      - PEERGATE_SERVER_URL=${PEERGATE_SERVER_URL:-}
+      - PEERGATE_INVITE_CODE=${PEERGATE_INVITE_CODE:-}
+      - PEERGATE_NODE_NAME=${PEERGATE_NODE_NAME:-}
+      - PEERGATE_PREFERRED_IP=${PEERGATE_PREFERRED_IP:-}
+      - PEERGATE_LOCAL_LISTEN=127.0.0.1:31090
+      - PEERGATE_IFACE=pg0
+      - PEERGATE_DIRECT_PORT=31820
+    volumes:
+      - ./peergate-state:/root/.peergate

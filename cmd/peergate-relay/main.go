@@ -20,7 +20,7 @@ import (
 func main() {
 	udpListen := flag.String("udp", envOr("PEERGATE_RELAY_UDP", ":31820"), "UDP relay listen address (empty to disable)")
 	wssListen := flag.String("wss", envOr("PEERGATE_RELAY_WSS", ":31443"), "TLS WSS relay listen address (empty to disable)")
-	secret := flag.String("secret", os.Getenv("PEERGATE_RELAY_SECRET"), "Shared relay secret from Hong Kong control plane")
+	secret := flag.String("secret", os.Getenv("PEERGATE_RELAY_SECRET"), "Shared relay secret from control plane")
 	dataDir := flag.String("data", envOr("PEERGATE_RELAY_DATA", "./relay-data"), "Directory for auto-generated TLS cert/key")
 	publicHosts := flag.String("hosts", os.Getenv("PEERGATE_RELAY_HOSTS"), "Comma-separated public IPs/hostnames for TLS cert SANs")
 	flag.Parse()

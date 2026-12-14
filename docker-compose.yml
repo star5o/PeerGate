@@ -1,5 +1,6 @@
 services:
   peergate-server:
+    image: ghcr.io/star5o/peergate:latest
     build: .
     container_name: peergate-server
     restart: unless-stopped
