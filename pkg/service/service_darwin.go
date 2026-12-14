@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -69,8 +70,26 @@ func Install(cfg Config) error {
 		return fmt.Errorf("write launchd plist: %w", err)
 	}
 	_ = exec.Command("launchctl", "bootout", "system/"+darwinLabel).Run()
-	if out, err := exec.Command("launchctl", "bootstrap", "system", darwinPlist).CombinedOutput(); err != nil {
-		return fmt.Errorf("launchctl bootstrap: %v (%s)", err, strings.TrimSpace(string(out)))
+	// launchctl bootout is asynchronous while the previous daemon shuts down gracefully;
+	// wait until launchd removes the old job before bootstrapping the updated plist.
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := exec.Command("launchctl", "print", "system/"+darwinLabel).Run(); err != nil {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	var bootErr error
+	var bootOut []byte
+	for attempt := 0; attempt < 6; attempt++ {
+		bootOut, bootErr = exec.Command("launchctl", "bootstrap", "system", darwinPlist).CombinedOutput()
+		if bootErr == nil {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if bootErr != nil {
+		return fmt.Errorf("launchctl bootstrap: %v (%s)", bootErr, strings.TrimSpace(string(bootOut)))
 	}
 	_ = exec.Command("launchctl", "kickstart", "-k", "system/"+darwinLabel).Run()
 	return nil
