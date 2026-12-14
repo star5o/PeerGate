@@ -86,8 +86,11 @@ type peerState struct {
 	directAddr      *net.UDPAddr
 	directSeen      time.Time
 	directRTTMs     float64
+	routeMode       string // optional pairwise policy: direct | relay | relay-fallback
+	routeRelayID    string // optional pinned relay ID for this peer
 
 	activePath    string
+	activeRelayID string
 	activeEP      string
 	activeRTTMs   float64
 	txBytes       uint64
@@ -137,7 +140,8 @@ type Bind struct {
 	mode             string // auto | direct | relay | fallback
 	preferredRelayID string // optional pinned relay ID when mode == relay
 	ticket           protocol.RelayTicket
-	directConn  *net.UDPConn
+	relayTickets     map[string]protocol.RelayTicket // per-relay tickets (e.g. node jump-relays)
+	directConn       *net.UDPConn
 	actualPort  uint16
 	peers       map[[32]byte]*peerState
 	ipToPub     map[string][32]byte
@@ -310,10 +314,39 @@ func (b *Bind) SetPreferredRelay(relayID string) {
 	b.mu.Unlock()
 }
 
+// SetRelayTickets configures per-relay signed tickets (used for node-hosted jump relays).
+func (b *Bind) SetRelayTickets(tickets map[string]protocol.RelayTicket) {
+	b.mu.Lock()
+	if len(tickets) == 0 {
+		b.relayTickets = nil
+	} else {
+		cp := make(map[string]protocol.RelayTicket, len(tickets))
+		for k, v := range tickets {
+			cp[k] = v
+		}
+		b.relayTickets = cp
+	}
+	b.mu.Unlock()
+}
+
+func (b *Bind) ticketForRelayLocked(relayID string) protocol.RelayTicket {
+	if b.relayTickets != nil {
+		if tk, ok := b.relayTickets[relayID]; ok && tk.Signature != "" {
+			return tk
+		}
+	}
+	return b.ticket
+}
+
 func (b *Bind) refreshPeerPathsLocked() {
 	for pub, ps := range b.peers {
-		pt, _, _, _, epDesc, rtt := b.pickTransportLocked(pub, ps, b.mode)
+		pt, _, rc, _, epDesc, rtt := b.pickTransportLocked(pub, ps, b.mode)
 		ps.activePath = pt
+		if rc != nil {
+			ps.activeRelayID = rc.info.ID
+		} else {
+			ps.activeRelayID = ""
+		}
 		ps.activeEP = epDesc
 		if rtt > 0 {
 			ps.activeRTTMs = rtt
@@ -352,6 +385,8 @@ func (b *Bind) ApplyConfig(peers []protocol.PeerInfo, relays []protocol.RelayInf
 		ps.nodeID = p.NodeID
 		ps.overlayIP = p.OverlayIP
 		ps.directEndpoints = append([]string(nil), p.DirectEndpoints...)
+		ps.routeMode = strings.TrimSpace(p.RouteMode)
+		ps.routeRelayID = strings.TrimSpace(p.RouteRelayID)
 		nextPeers[pub] = ps
 		if p.OverlayIP != "" {
 			nextIP[p.OverlayIP] = pub
@@ -407,6 +442,7 @@ func (b *Bind) ApplyConfig(peers []protocol.PeerInfo, relays []protocol.RelayInf
 		}
 	}
 	b.relayOrder = order
+	b.refreshPeerPathsLocked()
 	ctx := b.ctx
 	b.mu.Unlock()
 
@@ -449,17 +485,22 @@ func (b *Bind) SnapshotPeerStates() ([]protocol.PeerPathState, string, float64, 
 	var rttSum float64
 	var rttCnt int
 
+	now := time.Now()
 	for _, ps := range b.peers {
+		directOK := ps.directAddr != nil && now.Sub(ps.directSeen) < 15*time.Second
 		st := protocol.PeerPathState{
-			PeerNodeID:    ps.nodeID,
-			PeerPubKey:    ps.pubB64,
-			PeerIP:        ps.overlayIP,
-			PathType:      ps.activePath,
-			Endpoint:      ps.activeEP,
-			RTTMs:         ps.activeRTTMs,
-			TxBytes:       ps.txBytes,
-			RxBytes:       ps.rxBytes,
-			LastHandshake: ps.lastHandshake,
+			PeerNodeID:      ps.nodeID,
+			PeerPubKey:      ps.pubB64,
+			PeerIP:          ps.overlayIP,
+			PathType:        ps.activePath,
+			RelayID:         ps.activeRelayID,
+			Endpoint:        ps.activeEP,
+			RTTMs:           ps.activeRTTMs,
+			DirectReachable: directOK,
+			DirectRTTMs:     ps.directRTTMs,
+			TxBytes:         ps.txBytes,
+			RxBytes:         ps.rxBytes,
+			LastHandshake:   ps.lastHandshake,
 		}
 		if st.PathType == "" {
 			st.PathType = protocol.PathNone
@@ -557,6 +598,11 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if ps != nil {
 		b.mu.Lock()
 		ps.activePath = pathType
+		if rc != nil {
+			ps.activeRelayID = rc.info.ID
+		} else {
+			ps.activeRelayID = ""
+		}
 		ps.activeEP = epDesc
 		if rtt > 0 {
 			ps.activeRTTMs = rtt
@@ -605,6 +651,56 @@ func (b *Bind) pickTransport(pub [32]byte, ps *peerState, mode string) (pathType
 
 func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pathType string, directAddr *net.UDPAddr, rc *relayClient, useWS bool, epDesc string, rtt float64) {
 	now := time.Now()
+
+	// Check control-plane pairwise route policy for this specific peer (A <-> B) first.
+	if ps != nil && ps.routeMode != "" && ps.routeMode != protocol.RouteModeAuto {
+		switch ps.routeMode {
+		case protocol.RouteModeDirect:
+			if !b.opts.DisableDirect {
+				if ps.directAddr != nil && now.Sub(ps.directSeen) < 15*time.Second {
+					cp := *ps.directAddr
+					return protocol.PathDirect, &cp, nil, false, cp.String(), ps.directRTTMs
+				}
+				if len(ps.directEndpoints) > 0 {
+					if addr, err := net.ResolveUDPAddr("udp4", ps.directEndpoints[0]); err == nil {
+						return protocol.PathDirect, addr, nil, false, addr.String(), 0
+					}
+				}
+			}
+			return protocol.PathNone, nil, nil, false, "", 0
+
+		case protocol.RouteModeRelay:
+			if ps.routeRelayID != "" {
+				if rc, ws, pt, desc, r := b.findHealthyRelayByIDLocked(ps.routeRelayID); rc != nil {
+					return pt, nil, rc, ws, desc, r
+				}
+			}
+			// Graceful fallback if pinned relay is temporarily unreachable.
+			for _, tier := range []string{"lan", "edge", "fallback", ""} {
+				if rc, ws, pt, desc, r := b.findHealthyRelayLocked(tier); rc != nil {
+					return pt, nil, rc, ws, desc, r
+				}
+			}
+			return protocol.PathNone, nil, nil, false, "", 0
+
+		case protocol.RouteModeRelayFallback:
+			if !b.opts.DisableDirect && ps.directAddr != nil && now.Sub(ps.directSeen) < 15*time.Second {
+				cp := *ps.directAddr
+				return protocol.PathDirect, &cp, nil, false, cp.String(), ps.directRTTMs
+			}
+			if ps.routeRelayID != "" {
+				if rc, ws, pt, desc, r := b.findHealthyRelayByIDLocked(ps.routeRelayID); rc != nil {
+					return pt, nil, rc, ws, desc, r
+				}
+			}
+			for _, tier := range []string{"lan", "edge", "fallback", ""} {
+				if rc, ws, pt, desc, r := b.findHealthyRelayLocked(tier); rc != nil {
+					return pt, nil, rc, ws, desc, r
+				}
+			}
+			return protocol.PathNone, nil, nil, false, "", 0
+		}
+	}
 
 	// P0: Direct LAN/Campus UDP (allowed in ModeAuto and ModeDirectOnly)
 	if !b.opts.DisableDirect && (mode == protocol.ModeAuto || mode == protocol.ModeDirectOnly) && ps != nil {
@@ -979,7 +1075,7 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 
 	sendAuth := func() {
 		rc.bind.mu.RLock()
-		tk := rc.bind.ticket
+		tk := rc.bind.ticketForRelayLocked(rc.info.ID)
 		rc.bind.mu.RUnlock()
 		payload, _ := json.Marshal(tk)
 		frame := make([]byte, protocol.FrameHeaderSize+len(payload))
@@ -1104,7 +1200,7 @@ func (rc *relayClient) runWSSSession(ctx context.Context) error {
 
 	// Send TypeRelayAuth frame immediately.
 	rc.bind.mu.RLock()
-	tk := rc.bind.ticket
+	tk := rc.bind.ticketForRelayLocked(rc.info.ID)
 	rc.bind.mu.RUnlock()
 	payload, _ := json.Marshal(tk)
 	authFrame := make([]byte, protocol.FrameHeaderSize+len(payload))

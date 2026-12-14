@@ -8,13 +8,14 @@ import {
   Moon,
   Network as NetworkIcon,
   Radar,
+  Route,
   Settings,
   ShieldCheck,
   Sun,
   Users,
 } from 'lucide-react';
 
-export type TabKey = 'overview' | 'nodes' | 'acl' | 'users' | 'flows' | 'audit' | 'relays' | 'networks' | 'settings';
+export type TabKey = 'overview' | 'nodes' | 'topology' | 'acl' | 'users' | 'flows' | 'audit' | 'relays' | 'networks' | 'settings';
 
 interface Props {
   active: TabKey;
@@ -30,6 +31,7 @@ interface Props {
 const ITEMS: { key: TabKey; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { key: 'overview', label: '概览', icon: Activity },
   { key: 'nodes', label: '设备', icon: Laptop },
+  { key: 'topology', label: '拓扑与中转', icon: Route },
   { key: 'acl', label: '权限 ACL', icon: ShieldCheck },
   { key: 'users', label: '成员与邀请', icon: Users },
   { key: 'flows', label: '连接审计', icon: Radar },

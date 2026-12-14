@@ -31,7 +31,7 @@
           <circle cx="52" cy="37" r="2.2" fill="#10B981"/>
         </svg>
         <span>PeerGate</span>
-        <button class="brand-sub" id="versionBadge" type="button" title="点击检查更新">v0.2.7<span class="upd-dot" id="updateDot"></span></button>
+        <button class="brand-sub" id="versionBadge" type="button" title="点击检查更新">v0.2.8<span class="upd-dot" id="updateDot"></span></button>
       </div>
 
       <nav class="nav" id="nav">
@@ -177,6 +177,19 @@
           <div class="card">
             <div class="card-title" style="margin-bottom:6px">本机上报直连地址</div>
             <div class="card-sub" id="localEps">—</div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">本机跳板中继模式（Jump Relay）</div>
+                <div class="card-sub" id="jumpRelayDesc">开启后允许其他节点经由本机进行无状态 L4 盲转发（零加解密开销，独立每节点密钥）</div>
+              </div>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+                <input type="checkbox" id="jumpRelayToggle" />
+                允许本机作为中转跳板
+              </label>
+            </div>
+            <div class="card-sub mono" id="jumpRelayStatus">状态：未开启</div>
           </div>
           <div class="card">
             <div class="card-head">

@@ -54,6 +54,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/probe", s.handleProbe)
 	mux.HandleFunc("POST /api/routes", s.handleRoutes)
 	mux.HandleFunc("POST /api/hosts", s.handleHosts)
+	mux.HandleFunc("POST /api/jump-relay", s.handleJumpRelay)
 	mux.HandleFunc("POST /api/restart", s.handleRestart)
 	mux.HandleFunc("GET /api/update", s.handleUpdateCheck)
 	mux.HandleFunc("GET /api/flows", s.handleFlows)
@@ -167,6 +168,21 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.eng.SetManageHosts(req.Enabled); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.eng.Status())
+}
+
+func (s *Server) handleJumpRelay(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.eng.SetJumpRelayWanted(req.Enabled); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

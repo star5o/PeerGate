@@ -31,7 +31,7 @@ import (
 )
 
 // Version is the PeerGate release version (may be overridden at build time via -ldflags -X).
-var Version = "0.2.7"
+var Version = "0.2.8"
 
 const (
 	DefaultMTU = 1280
@@ -49,6 +49,7 @@ type PersistedState struct {
 	PreferredRelayID string                     `json:"preferred_relay_id,omitempty"`
 	AdvertisedRoutes []string                   `json:"advertised_routes,omitempty"`
 	ManageHosts      *bool                      `json:"manage_hosts,omitempty"`
+	JumpRelayWanted  *bool                      `json:"jump_relay_wanted,omitempty"`
 	CachedBundle     *protocol.NodeConfigBundle `json:"cached_bundle,omitempty"`
 }
 
@@ -81,13 +82,18 @@ type PeerStatusView struct {
 	ApprovedRoutes []string `json:"approved_routes,omitempty"`
 	OS             string   `json:"os"`
 	Role           string   `json:"role"`
-	Online         bool     `json:"online"`
-	AllowedPorts   string   `json:"allowed_ports"`
-	PathType       string   `json:"path_type"`
-	Endpoint       string   `json:"endpoint"`
-	RTTMs          float64  `json:"rtt_ms"`
-	TxBytes        uint64   `json:"tx_bytes"`
-	RxBytes        uint64   `json:"rx_bytes"`
+	Online          bool     `json:"online"`
+	AllowedPorts    string   `json:"allowed_ports"`
+	RouteMode       string   `json:"route_mode,omitempty"`
+	RouteRelayID    string   `json:"route_relay_id,omitempty"`
+	PathType        string   `json:"path_type"`
+	RelayID         string   `json:"relay_id,omitempty"`
+	Endpoint        string   `json:"endpoint"`
+	RTTMs           float64  `json:"rtt_ms"`
+	DirectReachable bool     `json:"direct_reachable,omitempty"`
+	DirectRTTMs     float64  `json:"direct_rtt_ms,omitempty"`
+	TxBytes         uint64   `json:"tx_bytes"`
+	RxBytes         uint64   `json:"rx_bytes"`
 }
 
 // StatusSnapshot is returned by Engine.Status() for CLI, Desktop UI, and Android UI.
@@ -115,8 +121,10 @@ type StatusSnapshot struct {
 	DirectEndpoints  []string             `json:"direct_endpoints"`
 	AdvertisedRoutes []string             `json:"advertised_routes"`
 	ApprovedRoutes   []string             `json:"approved_routes"`
-	ManageHosts      bool                 `json:"manage_hosts"`
-	TxBytes          uint64               `json:"tx_bytes"`
+	ManageHosts      bool                      `json:"manage_hosts"`
+	JumpRelayWanted  bool                      `json:"jump_relay_wanted"`
+	JumpRelay        *protocol.JumpRelayStatus `json:"jump_relay,omitempty"`
+	TxBytes          uint64                    `json:"tx_bytes"`
 	RxBytes          uint64               `json:"rx_bytes"`
 	ConfigVersion    int64                `json:"config_version"`
 	LastError        string               `json:"last_error,omitempty"`
@@ -142,10 +150,11 @@ type Engine struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	wgDev  *device.Device
-	bind   *transport.Bind
-	acl    *acl.Engine
-	tunDev tun.Device
+	wgDev     *device.Device
+	bind      *transport.Bind
+	acl       *acl.Engine
+	tunDev    tun.Device
+	jumpRelay *jumpRelayRunner
 }
 
 // DefaultStatePath returns ~/.config/peergate/state.json.
@@ -175,8 +184,9 @@ func New(opts Options) *Engine {
 		opts.Logf = log.Printf
 	}
 	e := &Engine{
-		opts: opts,
-		acl:  acl.NewEngine(),
+		opts:      opts,
+		acl:       acl.NewEngine(),
+		jumpRelay: newJumpRelayRunner(opts.Logf),
 	}
 	e.loadState()
 	if len(opts.AdvertiseRoutes) > 0 {
@@ -503,6 +513,9 @@ func (e *Engine) Stop() {
 	if cancel != nil {
 		cancel()
 	}
+	if e.jumpRelay != nil {
+		e.jumpRelay.stop()
+	}
 	if wgDev != nil {
 		wgDev.Close()
 	}
@@ -604,6 +617,19 @@ func (e *Engine) SetPreferredRelay(relayID string) error {
 	return nil
 }
 
+// SetJumpRelayWanted toggles this node's opt-in to serve as a stateless jump-relay for other peers.
+func (e *Engine) SetJumpRelayWanted(enabled bool) error {
+	e.mu.Lock()
+	v := enabled
+	e.state.JumpRelayWanted = &v
+	err := e.saveStateLocked()
+	e.mu.Unlock()
+	if !enabled && e.jumpRelay != nil {
+		e.jumpRelay.stop()
+	}
+	return err
+}
+
 // TriggerProbe forces an immediate direct LAN/campus probe cycle.
 func (e *Engine) TriggerProbe() {
 	e.mu.RLock()
@@ -650,10 +676,17 @@ func (e *Engine) Status() StatusSnapshot {
 		AdvertisedRoutes: append([]string{}, st.AdvertisedRoutes...),
 		ApprovedRoutes:   []string{},
 		ManageHosts:      e.shouldManageHostsLocked(),
+		JumpRelayWanted:  st.JumpRelayWanted != nil && *st.JumpRelayWanted,
 		LastError:        lastErr,
 		Peers:            []PeerStatusView{},
 		Relays:           []protocol.RelayInfo{},
 		ActiveFlows:      []protocol.FlowEvent{},
+	}
+	if e.jumpRelay != nil {
+		snap.JumpRelay = e.jumpRelay.status()
+		if snap.JumpRelay != nil && snap.JumpRelay.Enabled {
+			snap.JumpRelayWanted = true
+		}
 	}
 	if snap.AdvertisedRoutes == nil {
 		snap.AdvertisedRoutes = []string{}
@@ -710,12 +743,17 @@ func (e *Engine) Status() StatusSnapshot {
 				Role:           p.Role,
 				Online:         p.Online,
 				AllowedPorts:   p.AllowedPorts,
+				RouteMode:      p.RouteMode,
+				RouteRelayID:   p.RouteRelayID,
 				PathType:       protocol.PathNone,
 			}
 			if pt, ok := peerTelemetry[p.NodeID]; ok {
 				pv.PathType = pt.PathType
+				pv.RelayID = pt.RelayID
 				pv.Endpoint = pt.Endpoint
 				pv.RTTMs = pt.RTTMs
+				pv.DirectReachable = pt.DirectReachable
+				pv.DirectRTTMs = pt.DirectRTTMs
 				pv.TxBytes = pt.TxBytes
 				pv.RxBytes = pt.RxBytes
 			}
@@ -801,9 +839,24 @@ func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
 		}
 	}
 
-	// Update multi-transport peer endpoints, relays, and ticket.
+	// Reconcile embedded stateless jump-relay (enabled by Control Plane or local admin opt-in).
+	if e.jumpRelay != nil && b.Approved {
+		e.jumpRelay.reconcile(b.JumpRelay, e.opts.StatePath, b.NetworkCIDR)
+	} else if e.jumpRelay != nil {
+		e.jumpRelay.stop()
+	}
+
+	// Update multi-transport peer endpoints, relays (excluding self jump-relay), and tickets.
 	if bind != nil {
-		bind.ApplyConfig(b.Peers, b.Relays, b.RelayTicket)
+		filteredRelays := make([]protocol.RelayInfo, 0, len(b.Relays))
+		for _, r := range b.Relays {
+			if r.NodeID != "" && r.NodeID == b.NodeID {
+				continue
+			}
+			filteredRelays = append(filteredRelays, r)
+		}
+		bind.SetRelayTickets(b.RelayTickets)
+		bind.ApplyConfig(b.Peers, filteredRelays, b.RelayTicket)
 	}
 
 	// Sync WireGuard UAPI peers cleanly (least-privilege: ONLY peers & approved subnets in bundle!).
@@ -961,6 +1014,11 @@ func (e *Engine) sendTelemetry(sendJSON func(any) error) error {
 	bind := e.bind
 	mode := e.state.Mode
 	advRoutes := append([]string{}, e.state.AdvertisedRoutes...)
+	var jumpWanted *bool
+	if e.state.JumpRelayWanted != nil {
+		v := *e.state.JumpRelayWanted
+		jumpWanted = &v
+	}
 	var overlayCIDR string
 	if e.state.CachedBundle != nil {
 		overlayCIDR = e.state.CachedBundle.NetworkCIDR
@@ -973,6 +1031,10 @@ func (e *Engine) sendTelemetry(sendJSON func(any) error) error {
 		Version:          Version,
 		Mode:             mode,
 		AdvertisedRoutes: advRoutes,
+		JumpRelayWanted:  jumpWanted,
+	}
+	if e.jumpRelay != nil {
+		hb.JumpRelay = e.jumpRelay.status()
 	}
 	if bind != nil {
 		hb.DirectEndpoints = discoverDirectEndpoints(bind.DirectPort(), overlayCIDR)

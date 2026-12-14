@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 	"time"
@@ -86,6 +87,13 @@ type Node struct {
 	TxBytes          uint64                   `json:"tx_bytes"`
 	RxBytes          uint64                   `json:"rx_bytes"`
 	PeerStates       []protocol.PeerPathState `json:"peer_states"`
+	RelayEnabled     bool                     `json:"relay_enabled"`
+	RelaySecret      string                   `json:"-"` // per-node HMAC secret, never exposed in list APIs
+	RelayUDPPort     int                      `json:"relay_udp_port,omitempty"`
+	RelayWSSPort     int                      `json:"relay_wss_port,omitempty"`
+	RelayPriority    int                      `json:"relay_priority,omitempty"`
+	RelayCertSHA256  string                   `json:"relay_cert_sha256,omitempty"`
+	RelayActive      bool                     `json:"relay_active"`
 	LastSeen         int64                    `json:"last_seen"`
 	ExpiresAt        int64                    `json:"expires_at"` // 0 = never
 	Disabled         bool                     `json:"disabled"`
@@ -322,6 +330,17 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+CREATE TABLE IF NOT EXISTS peer_route_policies (
+	id TEXT PRIMARY KEY,
+	network_id TEXT NOT NULL,
+	node_a_id TEXT NOT NULL,
+	node_b_id TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	relay_id TEXT NOT NULL DEFAULT '',
+	comment TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_route_pair ON peer_route_policies(network_id, node_a_id, node_b_id);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
@@ -336,6 +355,13 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
 		{"nodes", "approved", "INTEGER NOT NULL DEFAULT 1"},
 		{"nodes", "advertised_routes_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"nodes", "approved_routes_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"nodes", "relay_enabled", "INTEGER NOT NULL DEFAULT 0"},
+		{"nodes", "relay_secret", "TEXT NOT NULL DEFAULT ''"},
+		{"nodes", "relay_udp_port", "INTEGER NOT NULL DEFAULT 31821"},
+		{"nodes", "relay_wss_port", "INTEGER NOT NULL DEFAULT 31444"},
+		{"nodes", "relay_priority", "INTEGER NOT NULL DEFAULT 20"},
+		{"nodes", "relay_cert_sha256", "TEXT NOT NULL DEFAULT ''"},
+		{"nodes", "relay_active", "INTEGER NOT NULL DEFAULT 0"},
 		{"invites", "auto_approve", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, c := range cols {
@@ -691,6 +717,7 @@ func (s *Store) DeleteNetwork(id string) error {
 	_, _ = s.db.Exec(`DELETE FROM invites WHERE network_id=?`, id)
 	_, _ = s.db.Exec(`DELETE FROM nodes WHERE network_id=?`, id)
 	_, _ = s.db.Exec(`DELETE FROM flow_logs WHERE network_id=?`, id)
+	_, _ = s.db.Exec(`DELETE FROM peer_route_policies WHERE network_id=?`, id)
 	_, err = s.db.Exec(`DELETE FROM networks WHERE id=?`, id)
 	s.BumpConfigVersion()
 	return err
@@ -1139,7 +1166,9 @@ func (s *Store) ListNodes(networkID string) ([]Node, error) {
 	             n.name, n.role, n.overlay_ip, n.pub_key, n.node_token, n.direct_endpoints_json,
 	             n.advertised_routes_json, n.approved_routes_json,
 	             n.os, n.arch, n.version, n.mode, n.online, n.approved, n.primary_path, n.avg_rtt_ms,
-	             n.tx_bytes, n.rx_bytes, n.peer_states_json, n.last_seen, n.expires_at, n.disabled, n.created_at
+	             n.tx_bytes, n.rx_bytes, n.peer_states_json,
+	             n.relay_enabled, n.relay_secret, n.relay_udp_port, n.relay_wss_port, n.relay_priority, n.relay_cert_sha256, n.relay_active,
+	             n.last_seen, n.expires_at, n.disabled, n.created_at
 	      FROM nodes n
 	      LEFT JOIN users u ON u.id = n.user_id`
 	var args []any
@@ -1223,9 +1252,55 @@ func (s *Store) UpdateNode(id, name, role, overlayIP string, disabled bool, expi
 }
 
 func (s *Store) DeleteNode(id string) error {
+	_, _ = s.db.Exec(`DELETE FROM peer_route_policies WHERE node_a_id=? OR node_b_id=? OR relay_id=?`, id, id, "node-"+id)
 	_, err := s.db.Exec(`DELETE FROM nodes WHERE id=?`, id)
 	s.BumpConfigVersion()
 	return err
+}
+
+// SetNodeJumpRelay toggles whether a regular client node hosts an embedded stateless L4 jump-relay.
+func (s *Store) SetNodeJumpRelay(id string, enabled bool, udpPort, wssPort, priority int) (*Node, error) {
+	cur, err := s.GetNode(id)
+	if err != nil {
+		return nil, err
+	}
+	secret := cur.RelaySecret
+	if enabled && secret == "" {
+		secret = randomHex(32)
+	}
+	if udpPort <= 0 {
+		udpPort = cur.RelayUDPPort
+		if udpPort <= 0 {
+			udpPort = protocol.DefaultLANRelayPort
+		}
+	}
+	if wssPort <= 0 {
+		wssPort = cur.RelayWSSPort
+		if wssPort <= 0 {
+			wssPort = protocol.DefaultRelayWSSPort + 1
+		}
+	}
+	if priority <= 0 {
+		priority = cur.RelayPriority
+		if priority <= 0 {
+			priority = 20
+		}
+	}
+	enInt := 0
+	activeInt := 0
+	if enabled {
+		enInt = 1
+		if cur.RelayActive {
+			activeInt = 1
+		}
+	}
+	_, err = s.db.Exec(`UPDATE nodes SET relay_enabled=?, relay_secret=?, relay_udp_port=?, relay_wss_port=?, relay_priority=?, relay_active=? WHERE id=?`,
+		enInt, secret, udpPort, wssPort, priority, activeInt, id)
+	if err != nil {
+		return nil, err
+	}
+	s.BumpConfigVersion()
+	return s.GetNode(id)
 }
 
 func (s *Store) UpdateNodeHeartbeat(nodeID string, hb protocol.NodeHeartbeat) (endpointsChanged bool, err error) {
@@ -1237,16 +1312,63 @@ func (s *Store) UpdateNodeHeartbeat(nodeID string, hb protocol.NodeHeartbeat) (e
 	}
 	advJSON, _ := json.Marshal(validAdv)
 
-	var oldEP string
-	_ = s.db.QueryRow(`SELECT direct_endpoints_json FROM nodes WHERE id=?`, nodeID).Scan(&oldEP)
+	var oldEP, oldCert, role, userID string
+	var oldEnabled, oldActive, oldUDP, oldWSS int
+	_ = s.db.QueryRow(`SELECT direct_endpoints_json, relay_enabled, relay_active, relay_udp_port, relay_wss_port, relay_cert_sha256, role, user_id FROM nodes WHERE id=?`, nodeID).
+		Scan(&oldEP, &oldEnabled, &oldActive, &oldUDP, &oldWSS, &oldCert, &role, &userID)
 	endpointsChanged = oldEP != string(epJSON)
+
+	// Allow admin/owner nodes to self-enable jump-relay from Desktop/CLI, and allow any node to opt-out.
+	if hb.JumpRelayWanted != nil {
+		want := *hb.JumpRelayWanted
+		if !want && oldEnabled != 0 {
+			if _, jerr := s.SetNodeJumpRelay(nodeID, false, oldUDP, oldWSS, 0); jerr == nil {
+				endpointsChanged = true
+				oldEnabled = 0
+				oldActive = 0
+			}
+		} else if want && oldEnabled == 0 {
+			canAuto := IsAdminRole(role)
+			if !canAuto && userID != "" {
+				if u, uerr := s.GetUser(userID); uerr == nil && IsAdminRole(u.Role) {
+					canAuto = true
+				}
+			}
+			if canAuto {
+				if _, jerr := s.SetNodeJumpRelay(nodeID, true, oldUDP, oldWSS, 20); jerr == nil {
+					endpointsChanged = true
+					oldEnabled = 1
+				}
+			}
+		}
+	}
+
+	newActive := 0
+	newUDP := oldUDP
+	newWSS := oldWSS
+	newCert := oldCert
+	if hb.JumpRelay != nil && hb.JumpRelay.Active && oldEnabled != 0 {
+		newActive = 1
+		if hb.JumpRelay.UDPPort > 0 {
+			newUDP = hb.JumpRelay.UDPPort
+		}
+		if hb.JumpRelay.WSSPort > 0 {
+			newWSS = hb.JumpRelay.WSSPort
+		}
+		if hb.JumpRelay.CertSHA256 != "" {
+			newCert = strings.ToUpper(strings.TrimSpace(hb.JumpRelay.CertSHA256))
+		}
+	}
+	if newActive != oldActive || newUDP != oldUDP || newWSS != oldWSS || newCert != oldCert {
+		endpointsChanged = true
+	}
 
 	_, err = s.db.Exec(`UPDATE nodes SET direct_endpoints_json=?, advertised_routes_json=?, os=CASE WHEN ?!='' THEN ? ELSE os END,
 		arch=CASE WHEN ?!='' THEN ? ELSE arch END, version=CASE WHEN ?!='' THEN ? ELSE version END,
 		mode=CASE WHEN ?!='' THEN ? ELSE mode END, online=1, primary_path=?, avg_rtt_ms=?,
-		tx_bytes=?, rx_bytes=?, peer_states_json=?, last_seen=? WHERE id=?`,
+		tx_bytes=?, rx_bytes=?, peer_states_json=?, relay_active=?, relay_udp_port=?, relay_wss_port=?, relay_cert_sha256=?, last_seen=? WHERE id=?`,
 		string(epJSON), string(advJSON), hb.OS, hb.OS, hb.Arch, hb.Arch, hb.Version, hb.Version, hb.Mode, hb.Mode,
-		hb.PrimaryPath, hb.AvgRTTMs, hb.TxBytes, hb.RxBytes, string(psJSON), time.Now().Unix(), nodeID)
+		hb.PrimaryPath, hb.AvgRTTMs, hb.TxBytes, hb.RxBytes, string(psJSON), newActive, newUDP, newWSS, newCert, time.Now().Unix(), nodeID)
 	if endpointsChanged {
 		s.BumpConfigVersion()
 	}
@@ -1261,12 +1383,209 @@ func (s *Store) SetNodeOnline(nodeID string, online bool) error {
 		_, err := s.db.Exec(`UPDATE nodes SET online=1, last_seen=? WHERE id=?`, time.Now().Unix(), nodeID)
 		return err
 	}
-	_, err := s.db.Exec(`UPDATE nodes SET online=?, primary_path=?, last_seen=? WHERE id=?`, v, path, time.Now().Unix(), nodeID)
+	_, err := s.db.Exec(`UPDATE nodes SET online=?, primary_path=?, relay_active=0, last_seen=? WHERE id=?`, v, path, time.Now().Unix(), nodeID)
 	return err
 }
 
 func (s *Store) ResetAllNodesOffline() {
-	_, _ = s.db.Exec(`UPDATE nodes SET online=0, primary_path='offline'`)
+	_, _ = s.db.Exec(`UPDATE nodes SET online=0, primary_path='offline', relay_active=0`)
+}
+
+// Pairwise Node-to-Node Route Policies (A <-> B)
+
+func canonicalPair(a, b string) (string, string) {
+	if a <= b {
+		return a, b
+	}
+	return b, a
+}
+
+func (s *Store) ListPeerRoutePolicies(networkID string) ([]protocol.PeerRoutePolicy, error) {
+	q := `SELECT id, network_id, node_a_id, node_b_id, mode, relay_id, comment, created_at FROM peer_route_policies`
+	var args []any
+	if networkID != "" {
+		q += ` WHERE network_id=?`
+		args = append(args, networkID)
+	}
+	q += ` ORDER BY created_at DESC`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.PeerRoutePolicy
+	for rows.Next() {
+		var p protocol.PeerRoutePolicy
+		if err := rows.Scan(&p.ID, &p.NetworkID, &p.NodeAID, &p.NodeBID, &p.Mode, &p.RelayID, &p.Comment, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return []protocol.PeerRoutePolicy{}, nil
+	}
+
+	// Enrich display names for nodes and relays (standalone + jump-relays).
+	nodeNames := map[string]string{}
+	if nodes, err := s.ListNodes(networkID); err == nil {
+		for _, n := range nodes {
+			nodeNames[n.ID] = n.Name
+		}
+	}
+	relayNames := map[string]string{}
+	if relays, err := s.ListRelays(); err == nil {
+		for _, r := range relays {
+			relayNames[r.ID] = r.Name
+		}
+	}
+	for id, name := range nodeNames {
+		relayNames["node-"+id] = name + " (节点跳板)"
+	}
+
+	for i := range out {
+		out[i].NodeAName = nodeNames[out[i].NodeAID]
+		out[i].NodeBName = nodeNames[out[i].NodeBID]
+		if out[i].RelayID != "" {
+			if rn, ok := relayNames[out[i].RelayID]; ok {
+				out[i].RelayName = rn
+			} else {
+				out[i].RelayName = out[i].RelayID
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) UpsertPeerRoutePolicy(p protocol.PeerRoutePolicy) (*protocol.PeerRoutePolicy, error) {
+	p.NodeAID = strings.TrimSpace(p.NodeAID)
+	p.NodeBID = strings.TrimSpace(p.NodeBID)
+	p.Mode = strings.TrimSpace(p.Mode)
+	p.RelayID = strings.TrimSpace(p.RelayID)
+	p.Comment = strings.TrimSpace(p.Comment)
+
+	if p.NodeAID == "" || p.NodeBID == "" {
+		return nil, errors.New("both node_a_id and node_b_id are required")
+	}
+	if p.NodeAID == p.NodeBID {
+		return nil, errors.New("node_a_id and node_b_id must be different")
+	}
+	nodeA, err := s.GetNode(p.NodeAID)
+	if err != nil {
+		return nil, fmt.Errorf("node A not found: %w", err)
+	}
+	nodeB, err := s.GetNode(p.NodeBID)
+	if err != nil {
+		return nil, fmt.Errorf("node B not found: %w", err)
+	}
+	if nodeA.NetworkID != nodeB.NetworkID {
+		return nil, errors.New("both nodes must belong to the same network")
+	}
+	p.NetworkID = nodeA.NetworkID
+	p.NodeAID, p.NodeBID = canonicalPair(p.NodeAID, p.NodeBID)
+
+	switch p.Mode {
+	case protocol.RouteModeDirect:
+		p.RelayID = ""
+	case protocol.RouteModeRelay, protocol.RouteModeRelayFallback:
+		if p.RelayID == "" {
+			return nil, errors.New("relay_id is required for relay routing modes")
+		}
+		if p.RelayID == "node-"+p.NodeAID || p.RelayID == "node-"+p.NodeBID {
+			return nil, errors.New("cannot use one of the two endpoints as its own jump relay")
+		}
+	default:
+		return nil, fmt.Errorf("invalid route mode %q (expected direct|relay|relay-fallback)", p.Mode)
+	}
+
+	if p.ID == "" {
+		p.ID = "prp-" + shortID()
+	}
+	p.CreatedAt = time.Now().Unix()
+
+	_, err = s.db.Exec(`INSERT INTO peer_route_policies(id, network_id, node_a_id, node_b_id, mode, relay_id, comment, created_at)
+		VALUES(?,?,?,?,?,?,?,?)
+		ON CONFLICT(network_id, node_a_id, node_b_id) DO UPDATE SET
+			mode=excluded.mode, relay_id=excluded.relay_id, comment=excluded.comment, created_at=excluded.created_at`,
+		p.ID, p.NetworkID, p.NodeAID, p.NodeBID, p.Mode, p.RelayID, p.Comment, p.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	s.BumpConfigVersion()
+
+	all, err := s.ListPeerRoutePolicies(p.NetworkID)
+	if err != nil {
+		return &p, nil
+	}
+	for i := range all {
+		if all[i].NodeAID == p.NodeAID && all[i].NodeBID == p.NodeBID {
+			return &all[i], nil
+		}
+	}
+	return &p, nil
+}
+
+func (s *Store) DeletePeerRoutePolicy(id string) (string, error) {
+	var netID string
+	_ = s.db.QueryRow(`SELECT network_id FROM peer_route_policies WHERE id=?`, id).Scan(&netID)
+	_, err := s.db.Exec(`DELETE FROM peer_route_policies WHERE id=?`, id)
+	s.BumpConfigVersion()
+	return netID, err
+}
+
+// SynthesizedJumpRelays returns RelayInfo descriptors for all online, active node jump-relays.
+func (s *Store) SynthesizedJumpRelays(networkID string) ([]protocol.RelayInfo, map[string]Node) {
+	nodes, err := s.ListNodes(networkID)
+	if err != nil {
+		return nil, nil
+	}
+	var out []protocol.RelayInfo
+	byRelayID := map[string]Node{}
+	now := time.Now().Unix()
+	for _, n := range nodes {
+		if n.Disabled || !n.Approved || !n.Online || !n.RelayEnabled || !n.RelayActive || n.RelaySecret == "" || n.RelayCertSHA256 == "" {
+			continue
+		}
+		if n.ExpiresAt > 0 && now > n.ExpiresAt {
+			continue
+		}
+		host := firstReachableHost(n.DirectEndpoints)
+		if host == "" {
+			continue
+		}
+		id := "node-" + n.ID
+		prio := n.RelayPriority
+		if prio <= 0 {
+			prio = 20
+		}
+		r := protocol.RelayInfo{
+			ID:         id,
+			Name:       n.Name + " (节点跳板)",
+			Region:     "lan",
+			Priority:   prio,
+			CertSHA256: n.RelayCertSHA256,
+			NodeID:     n.ID,
+			Enabled:    true,
+		}
+		if n.RelayUDPPort > 0 {
+			r.UDPAddr = fmt.Sprintf("%s:%d", host, n.RelayUDPPort)
+		}
+		if n.RelayWSSPort > 0 {
+			r.WSSURL = fmt.Sprintf("wss://%s:%d/ws/relay", host, n.RelayWSSPort)
+		}
+		out = append(out, r)
+		byRelayID[id] = n
+	}
+	return out, byRelayID
+}
+
+func firstReachableHost(endpoints []string) string {
+	for _, ep := range endpoints {
+		if h, _, err := net.SplitHostPort(strings.TrimSpace(ep)); err == nil && h != "" {
+			return h
+		}
+	}
+	return ""
 }
 
 // ACL Rules
@@ -1478,6 +1797,18 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 		}
 	}
 
+	// Load pairwise route policies for this network and index overrides affecting target.
+	pairPolicies := map[string]protocol.PeerRoutePolicy{}
+	if pols, perr := s.ListPeerRoutePolicies(target.NetworkID); perr == nil {
+		for _, pol := range pols {
+			if pol.NodeAID == target.ID {
+				pairPolicies[pol.NodeBID] = pol
+			} else if pol.NodeBID == target.ID {
+				pairPolicies[pol.NodeAID] = pol
+			}
+		}
+	}
+
 	// 2. Least-privilege peer visibility: include peer P only if target<->P or target->P's approved subnet is allowed.
 	var visiblePeers []protocol.PeerInfo
 	for _, peer := range activeNodes {
@@ -1495,7 +1826,7 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 		if summaryPorts == "" && subnetPorts != "" {
 			summaryPorts = subnetPorts
 		}
-		visiblePeers = append(visiblePeers, protocol.PeerInfo{
+		pi := protocol.PeerInfo{
 			NodeID:          peer.ID,
 			Name:            peer.Name,
 			Hostname:        hosts.Hostname(peer.Name, hostDomain),
@@ -1510,13 +1841,38 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 			OS:              peer.OS,
 			Role:            peer.Role,
 			AllowedPorts:    summaryPorts,
-		})
+		}
+		if pol, ok := pairPolicies[peer.ID]; ok {
+			pi.RouteMode = pol.Mode
+			pi.RouteRelayID = pol.RelayID
+		}
+		visiblePeers = append(visiblePeers, pi)
 	}
 
 	enabledRelays := make([]protocol.RelayInfo, 0, len(relays))
 	for _, r := range relays {
 		if r.Enabled {
 			enabledRelays = append(enabledRelays, r)
+		}
+	}
+
+	// Synthesize active node jump-relays (excluding target itself) and issue per-relay zero-trust tickets.
+	relayTickets := map[string]protocol.RelayTicket{}
+	jumpRelays, jumpNodes := s.SynthesizedJumpRelays(target.NetworkID)
+	for _, jr := range jumpRelays {
+		if jr.NodeID == target.ID {
+			continue
+		}
+		enabledRelays = append(enabledRelays, jr)
+		if jn, ok := jumpNodes[jr.ID]; ok && jn.RelaySecret != "" {
+			jtk := protocol.RelayTicket{
+				NodeID:    target.ID,
+				PubKey:    target.PubKey,
+				NetworkID: target.NetworkID,
+				ExpiresAt: now.Add(24 * time.Hour).Unix(),
+			}
+			jtk.Sign(jn.RelaySecret)
+			relayTickets[jr.ID] = jtk
 		}
 	}
 	sort.Slice(enabledRelays, func(i, j int) bool { return enabledRelays[i].Priority < enabledRelays[j].Priority })
@@ -1528,6 +1884,20 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 		ExpiresAt: now.Add(24 * time.Hour).Unix(),
 	}
 	ticket.Sign(s.RelaySecret())
+
+	var jumpCfg *protocol.JumpRelayConfig
+	if target.RelayEnabled && target.RelaySecret != "" {
+		jumpCfg = &protocol.JumpRelayConfig{
+			Enabled:  true,
+			UDPPort:  target.RelayUDPPort,
+			WSSPort:  target.RelayWSSPort,
+			Secret:   target.RelaySecret,
+			Priority: target.RelayPriority,
+		}
+	}
+	if len(relayTickets) == 0 {
+		relayTickets = nil
+	}
 
 	return &protocol.NodeConfigBundle{
 		ConfigVersion:    s.ConfigVersion(),
@@ -1548,6 +1918,8 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 		InboundRules:     inbound,
 		Relays:           enabledRelays,
 		RelayTicket:      ticket,
+		RelayTickets:     relayTickets,
+		JumpRelay:        jumpCfg,
 	}, nil
 }
 
@@ -1756,13 +2128,15 @@ func (s *Store) loadUserGroupNames() map[string][]string {
 func scanNode(rows *sql.Rows, userGroups map[string][]string, hostDomain string) (Node, error) {
 	var n Node
 	var epJSON, advJSON, appJSON, psJSON string
-	var online, approved, disabled int
+	var online, approved, disabled, relayEnabled, relayActive int
 	err := rows.Scan(
 		&n.ID, &n.NetworkID, &n.UserID, &n.Username, &n.DisplayName,
 		&n.Name, &n.Role, &n.OverlayIP, &n.PubKey, &n.NodeToken, &epJSON,
 		&advJSON, &appJSON,
 		&n.OS, &n.Arch, &n.Version, &n.Mode, &online, &approved, &n.PrimaryPath, &n.AvgRTTMs,
-		&n.TxBytes, &n.RxBytes, &psJSON, &n.LastSeen, &n.ExpiresAt, &disabled, &n.CreatedAt,
+		&n.TxBytes, &n.RxBytes, &psJSON,
+		&relayEnabled, &n.RelaySecret, &n.RelayUDPPort, &n.RelayWSSPort, &n.RelayPriority, &n.RelayCertSHA256, &relayActive,
+		&n.LastSeen, &n.ExpiresAt, &disabled, &n.CreatedAt,
 	)
 	if err != nil {
 		return n, err
@@ -1771,6 +2145,8 @@ func scanNode(rows *sql.Rows, userGroups map[string][]string, hostDomain string)
 	n.Online = online != 0
 	n.Approved = approved != 0
 	n.Disabled = disabled != 0
+	n.RelayEnabled = relayEnabled != 0
+	n.RelayActive = relayActive != 0
 	_ = json.Unmarshal([]byte(epJSON), &n.DirectEndpoints)
 	if n.DirectEndpoints == nil {
 		n.DirectEndpoints = []string{}

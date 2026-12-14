@@ -57,6 +57,8 @@ func main() {
 		cmdProbe(args)
 	case "routes":
 		cmdRoutes(args)
+	case "jump-relay":
+		cmdJumpRelay(args)
 	case "service":
 		cmdService(args)
 	case "ui":
@@ -84,6 +86,7 @@ Usage:
   peergate daemon [--listen 127.0.0.1:31090] [--port 31820] [--iface pg0] [--advertise-routes 192.168.1.0/24] [--hosts=true] [--open]
   peergate service <install|uninstall|start|stop|status>  Install/manage OS background service (launchd/systemd/Windows SCM)
   peergate routes [list | set <cidr1,cidr2> | clear]      Advertise LAN subnets as a Subnet Router
+  peergate jump-relay <on|off|status>                     Toggle embedded stateless jump-relay on this node
   peergate up                      Start tunnel on running daemon (or run foreground if no daemon)
   peergate down                    Stop tunnel on running daemon
   peergate status [--json]         Show local node IP, hostname, CIDR, routes, path, and peer summary
@@ -579,6 +582,64 @@ func cmdUpdate(args []string) {
 		} else {
 			fmt.Printf("Note: restart the background service manually (`sudo peergate service start`): %v\n", err)
 		}
+	}
+}
+
+func cmdJumpRelay(args []string) {
+	fs := flag.NewFlagSet("jump-relay", flag.ExitOnError)
+	apiAddr := fs.String("api", envOr("PEERGATE_LOCAL_API", defaultLocalAPI), "Local daemon API URL")
+	statePath := fs.String("state", engine.DefaultStatePath(), "State file path")
+	_ = fs.Parse(args)
+
+	action := "status"
+	if fs.NArg() > 0 {
+		action = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	}
+	switch action {
+	case "on", "enable", "true":
+		body, _ := json.Marshal(map[string]bool{"enabled": true})
+		if daemonAlive(*apiAddr) {
+			if _, err := postLocal(*apiAddr+"/api/jump-relay", body); err != nil {
+				log.Fatalf("enable jump-relay failed: %v", err)
+			}
+		} else {
+			eng := engine.New(engine.Options{StatePath: *statePath})
+			if err := eng.SetJumpRelayWanted(true); err != nil {
+				log.Fatalf("save jump-relay preference failed: %v", err)
+			}
+		}
+		fmt.Println("Jump-relay opt-in enabled (control plane will activate stateless forwarding for admin nodes).")
+	case "off", "disable", "false":
+		body, _ := json.Marshal(map[string]bool{"enabled": false})
+		if daemonAlive(*apiAddr) {
+			if _, err := postLocal(*apiAddr+"/api/jump-relay", body); err != nil {
+				log.Fatalf("disable jump-relay failed: %v", err)
+			}
+		} else {
+			eng := engine.New(engine.Options{StatePath: *statePath})
+			if err := eng.SetJumpRelayWanted(false); err != nil {
+				log.Fatalf("save jump-relay preference failed: %v", err)
+			}
+		}
+		fmt.Println("Jump-relay mode disabled.")
+	case "status":
+		snap := fetchStatus(*apiAddr, *statePath)
+		if snap.JumpRelay != nil && snap.JumpRelay.Active {
+			fmt.Printf("Jump-Relay: ACTIVE (UDP :%d, WSS :%d, peers=%d, bytes=%d)\n",
+				snap.JumpRelay.UDPPort, snap.JumpRelay.WSSPort, snap.JumpRelay.ActivePeers, snap.JumpRelay.RelayedBytes)
+			if snap.JumpRelay.CertSHA256 != "" {
+				fmt.Printf("Cert SHA256: %s\n", snap.JumpRelay.CertSHA256)
+			}
+		} else if snap.JumpRelayWanted {
+			fmt.Println("Jump-Relay: REQUESTED (waiting for control plane activation)")
+			if snap.JumpRelay != nil && snap.JumpRelay.Error != "" {
+				fmt.Printf("Error: %s\n", snap.JumpRelay.Error)
+			}
+		} else {
+			fmt.Println("Jump-Relay: OFF")
+		}
+	default:
+		log.Fatalf("unknown jump-relay action %q (expected on|off|status)", action)
 	}
 }
 

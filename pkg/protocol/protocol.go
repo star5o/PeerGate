@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the canonical PeerGate release version (overridden at build time via -ldflags -X).
-var Version = "0.2.7"
+var Version = "0.2.8"
 
 // Wire framing constants.
 // Magic "PG" (0x50, 0x47) is guaranteed disjoint from WireGuard packet type bytes (1..4).
@@ -54,6 +54,12 @@ const (
 	ModeDirectOnly = "direct"
 	ModeRelay      = "relay"
 	ModeFallback   = "fallback"
+
+	// Per-pair route policy override modes.
+	RouteModeAuto          = "auto"
+	RouteModeDirect        = "direct"
+	RouteModeRelay         = "relay"
+	RouteModeRelayFallback = "relay-fallback"
 
 	PathDirect      = "direct"
 	PathLANRelay    = "lan-relay"
@@ -313,18 +319,57 @@ type PeerInfo struct {
 	OS              string   `json:"os"`
 	Role            string   `json:"role"`
 	AllowedPorts    string   `json:"allowed_ports,omitempty"` // human summary of what local node can access on this peer
+	RouteMode       string   `json:"route_mode,omitempty"`    // optional pairwise policy: direct | relay | relay-fallback
+	RouteRelayID    string   `json:"route_relay_id,omitempty"`
 }
 
-// RelayInfo describes a stateless PeerGate L4 relay.
+// RelayInfo describes a stateless PeerGate L4 relay (standalone or node-hosted jump relay).
 type RelayInfo struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	Region     string `json:"region"`   // lan | edge | fallback
-	Priority   int    `json:"priority"` // lower = preferred (lan=10, edge=50, fallback=90)
+	Priority   int    `json:"priority"` // lower = preferred (lan=10, jump=20, edge=50, fallback=90)
 	UDPAddr    string `json:"udp_addr,omitempty"`
 	WSSURL     string `json:"wss_url,omitempty"`
 	CertSHA256 string `json:"cert_sha256,omitempty"`
+	NodeID     string `json:"node_id,omitempty"` // non-empty when hosted by a client node in jump-relay mode
 	Enabled    bool   `json:"enabled"`
+}
+
+// JumpRelayConfig instructs a client node to host an embedded stateless L4 relay hub.
+type JumpRelayConfig struct {
+	Enabled  bool   `json:"enabled"`
+	UDPPort  int    `json:"udp_port,omitempty"`
+	WSSPort  int    `json:"wss_port,omitempty"`
+	Secret   string `json:"secret,omitempty"` // per-node HMAC secret (never the global relay secret)
+	Priority int    `json:"priority,omitempty"`
+}
+
+// JumpRelayStatus reports live status of a client node's embedded stateless jump-relay.
+type JumpRelayStatus struct {
+	Enabled      bool   `json:"enabled"`
+	Active       bool   `json:"active"`
+	UDPPort      int    `json:"udp_port,omitempty"`
+	WSSPort      int    `json:"wss_port,omitempty"`
+	CertSHA256   string `json:"cert_sha256,omitempty"`
+	ActivePeers  int    `json:"active_peers,omitempty"`
+	RelayedBytes uint64 `json:"relayed_bytes,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+// PeerRoutePolicy defines a symmetric pairwise routing override between two nodes (NodeA <-> NodeB).
+type PeerRoutePolicy struct {
+	ID        string `json:"id"`
+	NetworkID string `json:"network_id"`
+	NodeAID   string `json:"node_a_id"`
+	NodeAName string `json:"node_a_name,omitempty"`
+	NodeBID   string `json:"node_b_id"`
+	NodeBName string `json:"node_b_name,omitempty"`
+	Mode      string `json:"mode"`               // direct | relay | relay-fallback
+	RelayID   string `json:"relay_id,omitempty"` // standalone relay ID or "node-<id>" jump relay
+	RelayName string `json:"relay_name,omitempty"`
+	Comment   string `json:"comment,omitempty"`
+	CreatedAt int64  `json:"created_at,omitempty"`
 }
 
 // CompiledRule is a concrete inbound ACL rule evaluated inside the target node's AuditingTUN.
@@ -359,21 +404,26 @@ type NodeConfigBundle struct {
 	ApprovedRoutes   []string       `json:"approved_routes,omitempty"`
 	Peers            []PeerInfo     `json:"peers"`
 	InboundRules     []CompiledRule `json:"inbound_rules"`
-	Relays           []RelayInfo    `json:"relays"`
-	RelayTicket      RelayTicket    `json:"relay_ticket"`
+	Relays           []RelayInfo            `json:"relays"`
+	RelayTicket      RelayTicket            `json:"relay_ticket"`
+	RelayTickets     map[string]RelayTicket `json:"relay_tickets,omitempty"`
+	JumpRelay        *JumpRelayConfig       `json:"jump_relay,omitempty"`
 }
 
 // PeerPathState is live runtime telemetry for a peer reported by a node.
 type PeerPathState struct {
-	PeerNodeID    string  `json:"peer_node_id"`
-	PeerPubKey    string  `json:"peer_pub_key"`
-	PeerIP        string  `json:"peer_ip"`
-	PathType      string  `json:"path_type"` // direct | lan-relay | relay-udp | relay-wss | fallback-wss | offline
-	Endpoint      string  `json:"endpoint"`
-	RTTMs         float64 `json:"rtt_ms"`
-	TxBytes       uint64  `json:"tx_bytes"`
-	RxBytes       uint64  `json:"rx_bytes"`
-	LastHandshake int64   `json:"last_handshake"`
+	PeerNodeID      string  `json:"peer_node_id"`
+	PeerPubKey      string  `json:"peer_pub_key"`
+	PeerIP          string  `json:"peer_ip"`
+	PathType        string  `json:"path_type"` // direct | lan-relay | relay-udp | relay-wss | fallback-wss | offline
+	RelayID         string  `json:"relay_id,omitempty"`
+	Endpoint        string  `json:"endpoint"`
+	RTTMs           float64 `json:"rtt_ms"`
+	DirectReachable bool    `json:"direct_reachable,omitempty"`
+	DirectRTTMs     float64 `json:"direct_rtt_ms,omitempty"`
+	TxBytes         uint64  `json:"tx_bytes"`
+	RxBytes         uint64  `json:"rx_bytes"`
+	LastHandshake   int64   `json:"last_handshake"`
 }
 
 // FlowEvent records an allowed or blocked L3/L4 connection observed on a node.
@@ -413,6 +463,8 @@ type NodeHeartbeat struct {
 	RxBytes          uint64             `json:"rx_bytes"`
 	RelayVersions    map[string]string  `json:"relay_versions,omitempty"`
 	RelayRTTMs       map[string]float64 `json:"relay_rtt_ms,omitempty"`
+	JumpRelay        *JumpRelayStatus   `json:"jump_relay,omitempty"`
+	JumpRelayWanted  *bool              `json:"jump_relay_wanted,omitempty"`
 }
 
 // WSMessage is the JSON envelope for /ws/node bidirectional control messages.

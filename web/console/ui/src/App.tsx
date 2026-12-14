@@ -31,6 +31,7 @@ import {
   NodeItem,
   OIDCSettings,
   RelayItem,
+  TopologySnapshot,
   UpdateInfo,
   UserItem,
 } from './api';
@@ -39,6 +40,7 @@ import { FloatingDock, TabKey } from './components/FloatingDock';
 import { MemberPortal } from './components/MemberPortal';
 import { PeerGateLogo } from './components/PeerGateLogo';
 import { QRCodeModal } from './components/QRCodeModal';
+import { TopologyPanel } from './components/TopologyPanel';
 
 function PathBadge({ path }: { path: string }) {
   const map: Record<string, { label: string; cls: string }> = {
@@ -93,6 +95,7 @@ export default function App() {
   const [groups, setGroups] = useState<GroupItem[]>([]);
   const [invites, setInvites] = useState<InviteItem[]>([]);
   const [relays, setRelays] = useState<RelayItem[]>([]);
+  const [topology, setTopology] = useState<TopologySnapshot | null>(null);
   const [relaySecret, setRelaySecret] = useState('');
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [showSecret, setShowSecret] = useState(false);
@@ -175,17 +178,18 @@ export default function App() {
   const loadAll = useCallback(async () => {
     if (!authed || !isAdmin) return;
     try {
-      const [ov, ns, rl, us, gs, invs, rls, pr, st, au] = await Promise.all([
+      const [ov, ns, rl, us, gs, invs, rls, pr, st, au, topo] = await Promise.all([
         api(`/api/v1/overview?network_id=${encodeURIComponent(activeNetID)}`),
         api(`/api/v1/nodes?network_id=${encodeURIComponent(activeNetID)}`),
         api(`/api/v1/acl?network_id=${encodeURIComponent(activeNetID)}`),
         api('/api/v1/users'),
         api('/api/v1/groups'),
         api(`/api/v1/invites?network_id=${encodeURIComponent(activeNetID)}`),
-        api('/api/v1/relays'),
+        api(`/api/v1/relays?network_id=${encodeURIComponent(activeNetID)}`),
         api('/api/v1/cidr/presets'),
         api('/api/v1/settings'),
         api(`/api/v1/audit?limit=150&q=${encodeURIComponent(auditQuery.trim())}`),
+        api(`/api/v1/topology?network_id=${encodeURIComponent(activeNetID)}`),
       ]);
       setOverview(ov);
       setNetworks(ov.networks || []);
@@ -196,6 +200,7 @@ export default function App() {
       setGroups(gs.groups || []);
       setInvites(invs.invites || []);
       setRelays(rls.relays || []);
+      setTopology(topo);
       setRelaySecret(rls.relay_secret || '');
       setCidrPresets(pr.presets || []);
       setAuditLogs(au.logs || []);
@@ -371,7 +376,7 @@ export default function App() {
                 </span>
               </div>
               <p className="text-xs text-muted-foreground flex flex-wrap items-center gap-1.5">
-                <span>{publicURL} · v{overview?.version || '0.2.6'} · {currentUser?.username || 'admin'} ({currentUser?.role || 'owner'})</span>
+                <span>{publicURL} · v{overview?.version || '0.2.8'} · {currentUser?.username || 'admin'} ({currentUser?.role || 'owner'})</span>
                 {updateInfo?.update_available ? (
                   <a
                     href={updateInfo.release_url}
@@ -629,6 +634,26 @@ export default function App() {
                           )}
                           <button
                             onClick={async () => {
+                              await api(`/api/v1/nodes/${n.id}/jump-relay`, {
+                                method: 'PUT',
+                                body: JSON.stringify({ enabled: !n.relay_enabled }),
+                              });
+                              loadAll();
+                              notify(n.relay_enabled ? `已关闭 ${n.name} 跳板模式` : `已为 ${n.name} 开启跳板模式`);
+                            }}
+                            title="允许该普通客户端节点一键作为两两节点之间的无状态中转跳板"
+                            className={`rounded-md border px-2 py-1 ${
+                              n.relay_active
+                                ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-400'
+                                : n.relay_enabled
+                                ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-400'
+                                : 'border-border hover:bg-muted'
+                            }`}
+                          >
+                            {n.relay_active ? '跳板中' : n.relay_enabled ? '跳板待启' : '开跳板'}
+                          </button>
+                          <button
+                            onClick={async () => {
                               await api(`/api/v1/nodes/${n.id}`, {
                                 method: 'PUT',
                                 body: JSON.stringify({ name: n.name, role: n.role, overlay_ip: n.overlay_ip, disabled: !n.disabled, expires_at: n.expires_at }),
@@ -672,6 +697,16 @@ export default function App() {
               </table>
             </div>
           </div>
+        )}
+
+        {/* TOPOLOGY & PAIRWISE RELAY */}
+        {tab === 'topology' && (
+          <TopologyPanel
+            networkId={activeNetID}
+            topology={topology}
+            onRefresh={loadAll}
+            notify={notify}
+          />
         )}
 
         {/* ACL RULES */}
@@ -1100,7 +1135,7 @@ export default function App() {
                         )}
                         {r.online && (
                           <span className="text-[10px] text-muted-foreground">
-                            {r.source === 'builtin' ? '内置' : r.source === 'client' ? '节点上报在线' : '直探在线'}
+                            {r.source === 'builtin' ? '内置' : r.source === 'node-jump' ? '节点跳板' : r.source === 'client' ? '节点上报在线' : '直探在线'}
                             {typeof r.active_peers === 'number' && r.active_peers > 0 ? ` · ${r.active_peers} 连接` : ''}
                             {typeof r.avg_rtt_ms === 'number' && r.avg_rtt_ms > 0.2 ? ` · ${r.avg_rtt_ms.toFixed(1)} ms` : ''}
                             {typeof r.relayed_bytes === 'number' && r.relayed_bytes > 0 ? ` · ${fmtBytes(r.relayed_bytes)}` : ''}
@@ -1111,9 +1146,18 @@ export default function App() {
                         {r.udp_addr ? `UDP: ${r.udp_addr}` : ''} {r.wss_url ? ` · WSS: ${r.wss_url}` : ''} {r.cert_sha256 ? ` · Pin: ${r.cert_sha256.slice(0, 12)}…` : ''}
                       </div>
                     </div>
-                    <button onClick={async () => { await api(`/api/v1/relays/${r.id}`, { method: 'DELETE' }); loadAll(); notify('已删除中继'); }} className="rounded border border-border p-1 text-red-600 hover:bg-red-500/10">
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {r.node_id ? (
+                      <button
+                        onClick={() => setTab('topology')}
+                        className="rounded border border-border px-2 py-1 text-[11px] hover:bg-muted"
+                      >
+                        管理跳板
+                      </button>
+                    ) : (
+                      <button onClick={async () => { await api(`/api/v1/relays/${r.id}`, { method: 'DELETE' }); loadAll(); notify('已删除中继'); }} className="rounded border border-border p-1 text-red-600 hover:bg-red-500/10">
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>

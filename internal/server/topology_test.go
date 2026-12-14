@@ -1,0 +1,215 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/star5o/peergate/internal/store"
+	"github.com/star5o/peergate/pkg/protocol"
+)
+
+func TestPairwiseRoutePoliciesAndJumpRelayZeroTrust(t *testing.T) {
+	st, err := store.Open(":memory:", "10.88.0.0/24", "https://pg.test")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// Allow all peers in default network for this test.
+	_, err = st.CreateACLRule(store.ACLRule{
+		NetworkID: "net-default",
+		Name:      "allow-all",
+		Priority:  10,
+		Enabled:   true,
+		Action:    "allow",
+		SrcType:   "all",
+		DstType:   "all",
+		Protocols: "all",
+		Ports:     "*",
+	})
+	if err != nil {
+		t.Fatalf("create acl: %v", err)
+	}
+
+	kpA, _ := protocol.GenerateKeyPair()
+	kpB, _ := protocol.GenerateKeyPair()
+	kpC, _ := protocol.GenerateKeyPair()
+
+	nodeA, _, err := st.CreateNode("net-default", "usr-admin", "alpha", "admin", kpA.PublicKey, "", "darwin", "arm64", "0.2.8", 0)
+	if err != nil {
+		t.Fatalf("create A: %v", err)
+	}
+	nodeB, _, err := st.CreateNode("net-default", "usr-admin", "beta", "server", kpB.PublicKey, "", "linux", "amd64", "0.2.8", 0)
+	if err != nil {
+		t.Fatalf("create B: %v", err)
+	}
+	nodeC, _, err := st.CreateNode("net-default", "usr-admin", "jumpbox", "server", kpC.PublicKey, "", "linux", "amd64", "0.2.8", 0)
+	if err != nil {
+		t.Fatalf("create C: %v", err)
+	}
+
+	// 1. Enable jump-relay on Node C and verify zero-trust per-node secret isolation.
+	nodeC, err = st.SetNodeJumpRelay(nodeC.ID, true, 31821, 31444, 20)
+	if err != nil {
+		t.Fatalf("enable jump relay: %v", err)
+	}
+	if nodeC.RelaySecret == "" || nodeC.RelaySecret == st.RelaySecret() {
+		t.Fatalf("expected distinct per-node jump relay secret, got %q", nodeC.RelaySecret)
+	}
+
+	bundleC, err := st.CompileNodeBundle(nodeC.ID)
+	if err != nil {
+		t.Fatalf("compile C: %v", err)
+	}
+	if bundleC.JumpRelay == nil || !bundleC.JumpRelay.Enabled || bundleC.JumpRelay.Secret != nodeC.RelaySecret {
+		t.Fatalf("expected JumpRelay config pushed to C, got %+v", bundleC.JumpRelay)
+	}
+
+	// Simulate Node C online heartbeat reporting active embedded jump-relay.
+	changed, err := st.UpdateNodeHeartbeat(nodeC.ID, protocol.NodeHeartbeat{
+		OS:              "linux",
+		Arch:            "amd64",
+		Version:         "0.2.8",
+		DirectEndpoints: []string{"192.168.50.10:31820"},
+		JumpRelay: &protocol.JumpRelayStatus{
+			Enabled:    true,
+			Active:     true,
+			UDPPort:    31821,
+			WSSPort:    31444,
+			CertSHA256: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		},
+	})
+	if err != nil || !changed {
+		t.Fatalf("heartbeat C failed: changed=%v err=%v", changed, err)
+	}
+
+	// 2. Pin pairwise route A <-> B through Node C's jump relay!
+	jumpRelayID := "node-" + nodeC.ID
+	pol, err := st.UpsertPeerRoutePolicy(protocol.PeerRoutePolicy{
+		NetworkID: "net-default",
+		NodeAID:   nodeB.ID, // intentionally reversed order to verify symmetric canonicalization
+		NodeBID:   nodeA.ID,
+		Mode:      protocol.RouteModeRelay,
+		RelayID:   jumpRelayID,
+		Comment:   "route A<->B via jumpbox",
+	})
+	if err != nil {
+		t.Fatalf("upsert route policy: %v", err)
+	}
+	if pol.RelayID != jumpRelayID {
+		t.Fatalf("unexpected policy relay_id %q", pol.RelayID)
+	}
+
+	// Verify BOTH A and B bundles receive symmetric RouteMode/RouteRelayID AND the synthesized jump relay + ticket.
+	for _, tc := range []struct {
+		selfID, peerID string
+	}{
+		{nodeA.ID, nodeB.ID},
+		{nodeB.ID, nodeA.ID},
+	} {
+		b, err := st.CompileNodeBundle(tc.selfID)
+		if err != nil {
+			t.Fatalf("compile %s: %v", tc.selfID, err)
+		}
+		var foundPeer bool
+		for _, p := range b.Peers {
+			if p.NodeID == tc.peerID {
+				foundPeer = true
+				if p.RouteMode != protocol.RouteModeRelay || p.RouteRelayID != jumpRelayID {
+					t.Fatalf("node %s peer %s expected relay/%s, got %s/%s", tc.selfID, tc.peerID, jumpRelayID, p.RouteMode, p.RouteRelayID)
+				}
+			} else if p.RouteMode != "" {
+				t.Fatalf("unrelated peer %s should not have route override, got %s", p.NodeID, p.RouteMode)
+			}
+		}
+		if !foundPeer {
+			t.Fatalf("peer %s missing in bundle for %s", tc.peerID, tc.selfID)
+		}
+
+		// Verify jump relay present & signed specifically with Node C's per-node secret (NOT global secret).
+		tk, ok := b.RelayTickets[jumpRelayID]
+		if !ok {
+			t.Fatalf("expected per-relay ticket for %s in bundle %s", jumpRelayID, tc.selfID)
+		}
+		if err := tk.Verify(nodeC.RelaySecret, time.Now()); err != nil {
+			t.Fatalf("jump ticket failed verify with jump secret: %v", err)
+		}
+		if err := tk.Verify(st.RelaySecret(), time.Now()); err == nil {
+			t.Fatalf("jump ticket MUST NOT validate against global relay secret")
+		}
+	}
+
+	// Verify Node C does NOT see itself as a jump relay.
+	bundleC2, _ := st.CompileNodeBundle(nodeC.ID)
+	for _, r := range bundleC2.Relays {
+		if r.ID == jumpRelayID {
+			t.Fatalf("jump node C must not receive itself in its relay list")
+		}
+	}
+
+	// 3. Verify Topology API computes lowest-RTT recommendation for non-direct online pair.
+	srv := New(st, "https://pg.test", nil)
+	_, _ = st.UpdateNodeHeartbeat(nodeC.ID, protocol.NodeHeartbeat{
+		OS:              "linux",
+		Arch:            "amd64",
+		Version:         "0.2.8",
+		DirectEndpoints: []string{"192.168.50.10:31820"},
+		JumpRelay: &protocol.JumpRelayStatus{
+			Enabled:    true,
+			Active:     true,
+			UDPPort:    31821,
+			WSSPort:    31444,
+			CertSHA256: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		},
+	})
+	_, _ = st.UpdateNodeHeartbeat(nodeA.ID, protocol.NodeHeartbeat{
+		DirectEndpoints: []string{"10.1.1.2:31820"},
+		PeerStates: []protocol.PeerPathState{
+			{PeerNodeID: nodeB.ID, PathType: protocol.PathLANRelay, RelayID: jumpRelayID, RTTMs: 8.5, DirectReachable: false},
+		},
+	})
+	_, _ = st.UpdateNodeHeartbeat(nodeB.ID, protocol.NodeHeartbeat{
+		DirectEndpoints: []string{"10.2.2.2:31820"},
+		PeerStates: []protocol.PeerPathState{
+			{PeerNodeID: nodeA.ID, PathType: protocol.PathLANRelay, RelayID: jumpRelayID, RTTMs: 8.8, DirectReachable: false},
+		},
+	})
+	srv.recordNodeTopology(nodeA.ID, protocol.NodeHeartbeat{
+		RelayRTTMs: map[string]float64{jumpRelayID: 3.2, "relay-builtin-wss": 50.0},
+	})
+	srv.recordNodeTopology(nodeB.ID, protocol.NodeHeartbeat{
+		RelayRTTMs: map[string]float64{jumpRelayID: 4.1, "relay-builtin-wss": 52.0},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/topology?network_id=net-default", nil)
+	rr := httptest.NewRecorder()
+	srv.handleTopology(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("topology HTTP %d: %s", rr.Code, rr.Body.String())
+	}
+	var snap struct {
+		Nodes           []TopologyNode           `json:"nodes"`
+		Relays          []RelayView              `json:"relays"`
+		Links           []TopologyLink           `json:"links"`
+		Policies        []protocol.PeerRoutePolicy `json:"policies"`
+		Recommendations []TopologyRecommendation `json:"recommendations"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode topology: %v", err)
+	}
+	if len(snap.Policies) != 1 {
+		t.Fatalf("expected 1 policy, got %d", len(snap.Policies))
+	}
+	var foundRec bool
+	for _, rec := range snap.Recommendations {
+		if rec.RelayID == jumpRelayID && rec.EstRTTMs > 7.0 && rec.EstRTTMs < 8.0 {
+			foundRec = true
+		}
+	}
+	if !foundRec {
+		t.Fatalf("expected lowest-RTT recommendation via %s (~7.3ms), got %+v", jumpRelayID, snap.Recommendations)
+	}
+}

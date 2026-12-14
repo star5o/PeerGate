@@ -77,6 +77,7 @@ type Server struct {
 	conns          map[string]*nodeConn    // nodeID -> live control WS
 	relayClientObs map[string]relayRuntime // relayID -> observed by connected clients
 	relayProbeObs  map[string]relayRuntime // relayID -> directly probed /health
+	nodeTopoObs    map[string]nodeTopoObs  // nodeID -> live relay RTTs & jump-relay stats
 	upgrader       websocket.Upgrader
 }
 
@@ -190,8 +191,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/nodes/{id}", s.requireAdmin(s.handleUpdateNode))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/approve", s.requireAdmin(s.handleApproveNode))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/routes", s.requireAdmin(s.handleApproveNodeRoutes))
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/jump-relay", s.requireAdmin(s.handleSetNodeJumpRelay))
 	mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.requireAdmin(s.handleDeleteNode))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/kick", s.requireAdmin(s.handleKickNode))
+
+	mux.HandleFunc("GET /api/v1/topology", s.requireAdmin(s.handleTopology))
+	mux.HandleFunc("GET /api/v1/route-policies", s.requireAdmin(s.handleListRoutePolicies))
+	mux.HandleFunc("POST /api/v1/route-policies", s.requireAdmin(s.handleUpsertRoutePolicy))
+	mux.HandleFunc("DELETE /api/v1/route-policies/{id}", s.requireAdmin(s.handleDeleteRoutePolicy))
 
 	mux.HandleFunc("GET /api/v1/invites", s.requireAdmin(s.handleListInvites))
 	mux.HandleFunc("POST /api/v1/invites", s.requireAdmin(s.handleCreateInvite))
@@ -611,6 +618,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			var hb protocol.NodeHeartbeat
 			if json.Unmarshal(env.Payload, &hb) == nil {
 				s.recordClientRelayTelemetry(hb)
+				s.recordNodeTopology(node.ID, hb)
 				changed, err := s.store.UpdateNodeHeartbeat(node.ID, hb)
 				if err == nil && changed {
 					go s.BroadcastNetwork(node.NetworkID)
@@ -1021,12 +1029,11 @@ func (s *Server) handleDeleteInvite(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListRelays(w http.ResponseWriter, r *http.Request) {
-	relays, err := s.store.ListRelays()
+	enriched, err := s.allRelaysEnriched(r, r.URL.Query().Get("network_id"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	enriched := s.enrichRelays(r.Context(), relays)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"relays":         enriched,
 		"relay_secret":   s.store.RelaySecret(),

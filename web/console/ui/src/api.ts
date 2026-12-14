@@ -52,6 +52,12 @@ export interface NodeItem {
   avg_rtt_ms: number;
   tx_bytes: number;
   rx_bytes: number;
+  relay_enabled?: boolean;
+  relay_active?: boolean;
+  relay_udp_port?: number;
+  relay_wss_port?: number;
+  relay_priority?: number;
+  relay_cert_sha256?: string;
   last_seen: number;
   expires_at: number;
   disabled: boolean;
@@ -148,6 +154,7 @@ export interface RelayItem {
   udp_addr: string;
   wss_url: string;
   cert_sha256: string;
+  node_id?: string;
   enabled: boolean;
   version?: string;
   online?: boolean;
@@ -155,6 +162,78 @@ export interface RelayItem {
   relayed_bytes?: number;
   avg_rtt_ms?: number;
   source?: string;
+}
+
+export interface PeerRoutePolicy {
+  id: string;
+  network_id: string;
+  node_a_id: string;
+  node_a_name?: string;
+  node_b_id: string;
+  node_b_name?: string;
+  mode: 'direct' | 'relay' | 'relay-fallback';
+  relay_id?: string;
+  relay_name?: string;
+  comment?: string;
+  created_at?: number;
+}
+
+export interface JumpRelayStatus {
+  enabled: boolean;
+  active: boolean;
+  udp_port?: number;
+  wss_port?: number;
+  cert_sha256?: string;
+  active_peers?: number;
+  relayed_bytes?: number;
+  error?: string;
+}
+
+export interface TopologyNode {
+  id: string;
+  name: string;
+  overlay_ip: string;
+  online: boolean;
+  os: string;
+  role: string;
+  version?: string;
+  relay_enabled: boolean;
+  relay_active: boolean;
+  relay_udp_port?: number;
+  relay_wss_port?: number;
+  relay_priority?: number;
+  relay_cert_sha256?: string;
+  jump_stats?: JumpRelayStatus;
+  relay_rtts?: Record<string, number>;
+}
+
+export interface TopologyLink {
+  from_node_id: string;
+  to_node_id: string;
+  path_type: string;
+  relay_id?: string;
+  endpoint?: string;
+  rtt_ms: number;
+  direct_reachable: boolean;
+  direct_rtt_ms?: number;
+}
+
+export interface TopologyRecommendation {
+  node_a_id: string;
+  node_a_name: string;
+  node_b_id: string;
+  node_b_name: string;
+  relay_id: string;
+  relay_name: string;
+  est_rtt_ms: number;
+}
+
+export interface TopologySnapshot {
+  nodes: TopologyNode[];
+  relays: RelayItem[];
+  links: TopologyLink[];
+  policies: PeerRoutePolicy[];
+  recommendations: TopologyRecommendation[];
 }
 
 export interface UpdateInfo {

@@ -86,10 +86,20 @@
     const subs = p.approved_routes && p.approved_routes.length ? (' · 子网: ' + p.approved_routes.join(',')) : '';
     const ports = (p.allowed_ports ? ('端口: ' + p.allowed_ports) : '仅入站') + subs;
     const hostBadge = p.hostname ? `<span class="pill" style="cursor:pointer;margin-left:4px" data-copy="${esc(p.hostname)}" title="点击复制主机名">${esc(p.hostname)}</span>` : '';
+    let routeBadge = '';
+    if (p.route_mode === 'relay') {
+      const rn = (lastStatus?.relays || []).find((r) => r.id === p.route_relay_id)?.name || p.route_relay_id || '';
+      routeBadge = `<span class="pill accent" title="控制面两两指定中转">指定中转${rn ? ': ' + esc(rn.replace(' (节点跳板)', '')) : ''}</span>`;
+    } else if (p.route_mode === 'relay-fallback') {
+      const rn = (lastStatus?.relays || []).find((r) => r.id === p.route_relay_id)?.name || p.route_relay_id || '';
+      routeBadge = `<span class="pill" title="直连优先，不通走指定中转">兜底: ${esc(rn.replace(' (节点跳板)', ''))}</span>`;
+    } else if (p.route_mode === 'direct') {
+      routeBadge = `<span class="pill green" title="控制面指定仅直连">策略: 仅直连</span>`;
+    }
     return `<div class="peer-row">
       <div class="peer-name"><span class="dot ${dotCls}"></span><span>${esc(p.name)}</span>${hostBadge}<span class="card-sub">${esc(p.os || p.role)}</span></div>
       <div class="mono" style="cursor:pointer" data-copy="${esc(p.overlay_ip)}" title="点击复制 IP">${esc(p.overlay_ip)}</div>
-      <div>${pathBadge(p.path_type)} <span class="card-sub" style="margin-left:4px">${rtt}</span></div>
+      <div>${pathBadge(p.path_type)} ${routeBadge} <span class="card-sub" style="margin-left:4px">${rtt}</span></div>
       <div class="card-sub">${esc(ports)}</div>
       <button class="btn" data-copy="${esc(p.hostname || p.overlay_ip)}">复制</button>
     </div>`;
@@ -155,6 +165,19 @@
     $('ctrlStatus').textContent = st.control_online ? '控制面在线 · ' + st.server_url : (st.last_error || ('控制面离线 · ' + (st.server_url || '')));
     $('nodeNameLabel').textContent = st.role ? ('角色: ' + st.role) : '';
     if ($('hostsToggle')) $('hostsToggle').checked = Boolean(st.manage_hosts);
+    if ($('jumpRelayToggle')) $('jumpRelayToggle').checked = Boolean(st.jump_relay_wanted || st.jump_relay?.enabled);
+    if ($('jumpRelayStatus')) {
+      const jr = st.jump_relay;
+      if (jr && jr.active) {
+        $('jumpRelayStatus').textContent = `● 跳板运行中 · UDP :${jr.udp_port} / WSS :${jr.wss_port} · 当前转发节点 ${jr.active_peers || 0} · 累计 ${fmtBytes(jr.relayed_bytes || 0)}`;
+      } else if (jr && jr.error) {
+        $('jumpRelayStatus').textContent = `⚠ 跳板启动异常：${jr.error}`;
+      } else if (st.jump_relay_wanted || jr?.enabled) {
+        $('jumpRelayStatus').textContent = '○ 已请求开启跳板，等待控制面下发配置（管理员设备将自动生效）';
+      } else {
+        $('jumpRelayStatus').textContent = '状态：未开启（可在 Web 控制台「拓扑与中转」中将已开启跳板的节点指定为两两中转）';
+      }
+    }
     if ($('routesInput') && document.activeElement !== $('routesInput')) {
       $('routesInput').value = (st.advertised_routes || []).join(', ');
     }
@@ -268,6 +291,14 @@
       const st = await api('/api/hosts', 'POST', { enabled: e.target.checked });
       render(st);
       showToast(e.target.checked ? '已启用自动 hosts 主机名同步' : '已关闭并清理 PeerGate hosts 区块');
+    } catch (err) { showToast(err.message); }
+  });
+
+  $('jumpRelayToggle')?.addEventListener('change', async (e) => {
+    try {
+      const st = await api('/api/jump-relay', 'POST', { enabled: e.target.checked });
+      render(st);
+      showToast(e.target.checked ? '已请求开启本机跳板中继模式' : '已关闭本机跳板中继模式');
     } catch (err) { showToast(err.message); }
   });
 

@@ -22,6 +22,7 @@ export function CommandPalette({ open, onClose, onNavigate, nodes }: Props) {
   const actions: { label: string; hint: string; run: () => void }[] = [
     { label: '前往 概览', hint: 'Overview', run: () => onNavigate('overview') },
     { label: '前往 设备列表', hint: 'Nodes', run: () => onNavigate('nodes') },
+    { label: '前往 拓扑探测与两两指定中转', hint: 'Topology & Jump', run: () => onNavigate('topology') },
     { label: '前往 权限矩阵 (ACL)', hint: 'ACL', run: () => onNavigate('acl') },
     { label: '前往 成员与生成邀请码', hint: 'Invites', run: () => onNavigate('users') },
     { label: '前往 连接审计（谁连了谁）', hint: 'Flow Audit', run: () => onNavigate('flows') },
