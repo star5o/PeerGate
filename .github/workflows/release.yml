@@ -86,7 +86,7 @@ jobs:
             target: windows-amd64
           - os: ubuntu-latest
             target: linux-amd64
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.target == 'darwin-arm64' && vars.MACOS_RUNNER != '' && fromJSON(vars.MACOS_RUNNER) || matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
