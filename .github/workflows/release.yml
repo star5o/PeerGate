@@ -48,18 +48,24 @@ jobs:
       - name: Build peergate-server, peergate-relay & peergate CLI
         run: |
           mkdir -p dist
+          RAW_TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          APP_VER="${RAW_TAG#v}"
+          if [[ ! "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            APP_VER="0.2.4"
+          fi
+          VER_LD="-X github.com/star5o/peergate/pkg/engine.Version=${APP_VER}"
           # Server & Relay (Linux amd64/arm64)
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w" -o dist/peergate-server-linux-$arch ./cmd/peergate-server
-            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w" -o dist/peergate-relay-linux-$arch ./cmd/peergate-relay
-            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w" -o dist/peergate-cli-linux-$arch ./cmd/peergate
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w ${VER_LD}" -o dist/peergate-server-linux-$arch ./cmd/peergate-server
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w ${VER_LD}" -o dist/peergate-relay-linux-$arch ./cmd/peergate-relay
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w ${VER_LD}" -o dist/peergate-cli-linux-$arch ./cmd/peergate
           done
           # macOS CLI (arm64 / amd64)
           for arch in arm64 amd64; do
-            CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -trimpath -ldflags="-s -w" -o dist/peergate-cli-darwin-$arch ./cmd/peergate
+            CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -trimpath -ldflags="-s -w ${VER_LD}" -o dist/peergate-cli-darwin-$arch ./cmd/peergate
           done
           # Windows CLI + official WHQL-signed wintun.dll
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/peergate.exe ./cmd/peergate
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w ${VER_LD}" -o dist/peergate.exe ./cmd/peergate
           curl -fsSL https://www.wintun.net/builds/wintun-0.14.1.zip -o /tmp/wintun.zip
           unzip -o /tmp/wintun.zip wintun/bin/amd64/wintun.dll -d /tmp/wintun-ext
           cp /tmp/wintun-ext/wintun/bin/amd64/wintun.dll dist/wintun.dll
@@ -101,12 +107,13 @@ jobs:
           RAW_TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           APP_VER="${RAW_TAG#v}"
           if [[ ! "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            APP_VER="0.2.1"
+            APP_VER="0.2.4"
           fi
+          VER_LD="-X github.com/star5o/peergate/pkg/engine.Version=${APP_VER}"
           if [[ "${{ matrix.target }}" == windows-* ]]; then
             mkdir -p ../dist-desktop/win-stage
-            go build -trimpath -tags production -ldflags="-s -w -H=windowsgui" -o ../dist-desktop/win-stage/peergate-desktop.exe .
-            (cd .. && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist-desktop/win-stage/peergate.exe ./cmd/peergate)
+            go build -trimpath -tags production -ldflags="-s -w -H=windowsgui ${VER_LD}" -o ../dist-desktop/win-stage/peergate-desktop.exe .
+            (cd .. && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w ${VER_LD}" -o dist-desktop/win-stage/peergate.exe ./cmd/peergate)
             curl -fsSL https://www.wintun.net/builds/wintun-0.14.1.zip -o ../wintun.zip
             powershell.exe -NoProfile -Command "Expand-Archive -Path '..\wintun.zip' -DestinationPath '..\wintun-ext' -Force"
             cp ../wintun-ext/wintun/bin/amd64/wintun.dll ../dist-desktop/win-stage/wintun.dll
@@ -120,13 +127,13 @@ jobs:
             MSYS_NO_PATHCONV=1 "$ISCC" "/DAppVersion=${APP_VER}" '..\packaging\windows\peergate.iss'
             rm -rf ../dist-desktop/win-stage ../wintun.zip ../wintun-ext
           elif [[ "${{ matrix.target }}" == darwin-* ]]; then
-            go build -trimpath -tags production -ldflags="-s -w" -o ../dist-desktop/peergate-desktop-darwin-arm64 .
-            (cd .. && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist-desktop/peergate-cli-tmp ./cmd/peergate)
+            go build -trimpath -tags production -ldflags="-s -w ${VER_LD}" -o ../dist-desktop/peergate-desktop-darwin-arm64 .
+            (cd .. && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w ${VER_LD}" -o dist-desktop/peergate-cli-tmp ./cmd/peergate)
             chmod +x ../packaging/macos/build-dmg.sh
             ../packaging/macos/build-dmg.sh ../dist-desktop/peergate-desktop-darwin-arm64 ../dist-desktop/peergate-cli-tmp "${APP_VER}" arm64 ../dist-desktop/PeerGate-darwin-arm64.dmg
             rm -f ../dist-desktop/peergate-cli-tmp ../dist-desktop/peergate-desktop-darwin-arm64
           else
-            go build -trimpath -tags production -ldflags="-s -w" -o ../dist-desktop/peergate-desktop-linux-amd64 .
+            go build -trimpath -tags production -ldflags="-s -w ${VER_LD}" -o ../dist-desktop/peergate-desktop-linux-amd64 .
           fi
       - uses: actions/upload-artifact@v4
         with:

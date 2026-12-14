@@ -55,6 +55,8 @@ func Install(cfg Config) error {
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
 	<key>StandardOutPath</key>
 	<string>/var/log/peergate.log</string>
 	<key>StandardErrorPath</key>

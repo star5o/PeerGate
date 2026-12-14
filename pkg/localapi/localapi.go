@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/star5o/peergate/pkg/engine"
 	"github.com/star5o/peergate/web/desktop"
@@ -15,8 +16,9 @@ import (
 
 // Server exposes PeerGate's local control REST API and Magpie-style Desktop UI on loopback.
 type Server struct {
-	eng  *engine.Engine
-	uiFS fs.FS
+	eng       *engine.Engine
+	uiFS      fs.FS
+	onRestart func()
 }
 
 // New creates a new local API server bound to eng.
@@ -25,6 +27,13 @@ func New(eng *engine.Engine) *Server {
 		eng:  eng,
 		uiFS: desktop.AssetsFS(),
 	}
+}
+
+// SetRestartFunc registers a callback invoked by POST /api/restart to gracefully exit the
+// daemon process so the OS service manager (launchd / systemd / Windows SCM) respawns it
+// into an updated binary without requiring a second privilege prompt.
+func (s *Server) SetRestartFunc(fn func()) {
+	s.onRestart = fn
 }
 
 // AssetsHandler returns an HTTP handler serving the embedded Magpie-style Desktop UI.
@@ -44,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/probe", s.handleProbe)
 	mux.HandleFunc("POST /api/routes", s.handleRoutes)
 	mux.HandleFunc("POST /api/hosts", s.handleHosts)
+	mux.HandleFunc("POST /api/restart", s.handleRestart)
 	mux.HandleFunc("GET /api/flows", s.handleFlows)
 	mux.HandleFunc("/", s.handleAssets)
 	return mux
@@ -164,6 +174,22 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleFlows(w http.ResponseWriter, r *http.Request) {
 	snap := s.eng.Status()
 	writeJSON(w, http.StatusOK, map[string]any{"flows": snap.ActiveFlows})
+}
+
+func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
+	if s.onRestart == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "restart not supported in embedded mode"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"restarting": true, "version": engine.Version})
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	fn := s.onRestart
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		fn()
+	}()
 }
 
 func (s *Server) handleAssets(w http.ResponseWriter, r *http.Request) {

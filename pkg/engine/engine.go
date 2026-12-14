@@ -30,8 +30,10 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
+// Version is the PeerGate release version (may be overridden at build time via -ldflags -X).
+var Version = "0.2.4"
+
 const (
-	Version    = "0.2.3"
 	DefaultMTU = 1280
 )
 
@@ -90,6 +92,7 @@ type PeerStatusView struct {
 
 // StatusSnapshot is returned by Engine.Status() for CLI, Desktop UI, and Android UI.
 type StatusSnapshot struct {
+	Version          string               `json:"version"`
 	Running          bool                 `json:"running"`
 	ControlOnline    bool                 `json:"control_online"`
 	Joined           bool                 `json:"joined"`
@@ -220,7 +223,7 @@ func (e *Engine) SetCustomTUN(dev tun.Device, skipIfaceConfig bool) {
 	e.mu.Unlock()
 }
 
-// Join registers this device against the Hong Kong Control Plane using an invite code.
+// Join registers this device against the Control Plane using an invite code.
 // The WireGuard private key is generated strictly locally and never transmitted.
 func (e *Engine) Join(ctx context.Context, serverURL, inviteCode, nodeName, preferredIP string) (*protocol.NodeConfigBundle, error) {
 	serverURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
@@ -632,6 +635,7 @@ func (e *Engine) Status() StatusSnapshot {
 	e.mu.RUnlock()
 
 	snap := StatusSnapshot{
+		Version:          Version,
 		Running:          running,
 		ControlOnline:    ctrlOnline,
 		Joined:           st.NodeToken != "",

@@ -19,7 +19,10 @@ func appleScriptEscape(s string) string {
 }
 
 // installSystemService pops up the native macOS Touch ID / administrator password dialog
-// (identical to Clash Verge / Surge) to install `/usr/local/bin/peergate` and start the launchd service.
+// (identical to Clash Verge / Surge) to register the launchd service.
+// When PeerGate.app is installed in /Applications, launchd points directly to the app bundle's
+// bundled `peergate` binary (and symlinks /usr/local/bin/peergate -> it), so future drag-and-drop
+// app updates auto-restart the daemon silently without any extra password prompts or commands.
 func installSystemService(userStatePath string) error {
 	elevateMu.Lock()
 	defer elevateMu.Unlock()
@@ -29,15 +32,30 @@ func installSystemService(userStatePath string) error {
 		return err
 	}
 
+	const appBundleCLI = "/Applications/PeerGate.app/Contents/MacOS/peergate"
 	var cmds []string
-	if cliPath != "/usr/local/bin/peergate" {
+	var targetCLI string
+
+	if cliPath == appBundleCLI {
+		targetCLI = appBundleCLI
 		cmds = append(cmds,
+			"xattr -dr com.apple.quarantine '/Applications/PeerGate.app' 2>/dev/null || true",
 			"mkdir -p /usr/local/bin",
-			fmt.Sprintf("cp -f %s /usr/local/bin/peergate", shSingleQuote(cliPath)),
-			"chmod 755 /usr/local/bin/peergate",
+			fmt.Sprintf("rm -f /usr/local/bin/peergate && ln -s %s /usr/local/bin/peergate", shSingleQuote(appBundleCLI)),
 		)
+	} else {
+		targetCLI = "/usr/local/bin/peergate"
+		if cliPath != targetCLI {
+			cmds = append(cmds,
+				"mkdir -p /usr/local/bin",
+				fmt.Sprintf("rm -f /usr/local/bin/peergate && cp -f %s /usr/local/bin/peergate", shSingleQuote(cliPath)),
+				"chmod 755 /usr/local/bin/peergate",
+				"xattr -d com.apple.quarantine /usr/local/bin/peergate 2>/dev/null || true",
+			)
+		}
 	}
-	installCmd := "/usr/local/bin/peergate service install"
+
+	installCmd := shSingleQuote(targetCLI) + " service install"
 	if strings.TrimSpace(userStatePath) != "" {
 		installCmd += " --migrate-from " + shSingleQuote(userStatePath)
 	}

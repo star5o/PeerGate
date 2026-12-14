@@ -97,6 +97,9 @@
 
   function render(st) {
     lastStatus = st;
+    if (st.version && $('versionBadge')) {
+      $('versionBadge').textContent = st.version.startsWith('v') ? st.version : ('v' + st.version);
+    }
     const dot = $('sideDot');
     dot.className = 'dot ' + (st.running ? (st.control_online ? 'ok' : 'warn') : (st.last_error ? 'err' : ''));
     $('sideStatus').textContent = st.running ? (st.control_online ? '已连接' : '离线缓存运行') : '已断开';

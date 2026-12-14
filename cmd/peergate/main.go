@@ -161,7 +161,10 @@ func cmdDaemon(args []string) {
 		}
 	}
 
-	runDaemon := func(ctx context.Context) error {
+	runDaemon := func(parentCtx context.Context) error {
+		ctx, cancel := context.WithCancel(parentCtx)
+		defer cancel()
+
 		eng := engine.New(engine.Options{
 			StatePath:       *statePath,
 			InterfaceName:   *iface,
@@ -177,6 +180,7 @@ func cmdDaemon(args []string) {
 		}
 
 		api := localapi.New(eng)
+		api.SetRestartFunc(cancel)
 		httpSrv := &http.Server{
 			Addr:              *listen,
 			Handler:           api.Handler(),

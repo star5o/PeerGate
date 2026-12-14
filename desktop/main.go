@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"time"
@@ -87,6 +88,7 @@ func main() {
 		modeAction = func(m string) { _ = eng.SetMode(m) }
 	} else {
 		log.Printf("PeerGate Desktop starting in attached daemon-proxy mode (target=%s)", daemonURL)
+		go syncDaemonVersion(daemonURL, *statePath)
 		uiHandler = newAttachedHandler(daemonURL, *statePath, wailsAssets)
 		startAction = func() {
 			if !daemonAlive(daemonURL) {
@@ -398,6 +400,86 @@ func postDaemon(endpoint string, body []byte) error {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 	return nil
+}
+
+func postDaemonStrict(endpoint string, body []byte) error {
+	c := &http.Client{Timeout: 4 * time.Second}
+	resp, err := c.Post(endpoint, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode >= 300 {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+func getDaemonStatus(daemonURL string) (engine.StatusSnapshot, bool) {
+	var snap engine.StatusSnapshot
+	raw, ok := getDaemonRaw(daemonURL + "/api/status")
+	if !ok {
+		return snap, false
+	}
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return snap, false
+	}
+	return snap, true
+}
+
+// syncDaemonVersion ensures a running background daemon matches this desktop app's version.
+// On macOS /Applications installs (v0.2.4+), launchd runs directly from the app bundle, so
+// POST /api/restart silently upgrades the daemon in ~1s with zero password prompts or commands.
+// Legacy installs pointing at an older copied binary automatically migrate once via OS elevation.
+func syncDaemonVersion(daemonURL, statePath string) {
+	if engine.Version == "" {
+		return
+	}
+	snap, ok := getDaemonStatus(daemonURL)
+	if !ok || snap.Version == engine.Version {
+		return
+	}
+	log.Printf("PeerGate daemon version mismatch (daemon=%q, desktop=%q); auto-upgrading...", snap.Version, engine.Version)
+	wasRunning := snap.Running
+
+	if runtime.GOOS == "darwin" {
+		if cliPath, err := findPeerGateCLI(); err == nil {
+			_ = exec.Command("/usr/bin/xattr", "-d", "com.apple.quarantine", cliPath).Run()
+		}
+	}
+
+	if err := postDaemonStrict(daemonURL+"/api/restart", nil); err == nil {
+		time.Sleep(450 * time.Millisecond)
+		deadline := time.Now().Add(7 * time.Second)
+		for time.Now().Before(deadline) {
+			if next, ok := getDaemonStatus(daemonURL); ok && next.Version == engine.Version {
+				log.Printf("PeerGate daemon auto-upgraded silently to v%s", next.Version)
+				if !wasRunning && next.Running {
+					_ = postDaemon(daemonURL+"/api/down", nil)
+				}
+				return
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+
+	log.Printf("PeerGate daemon still on %q after soft restart; migrating service definition once...", snap.Version)
+	if err := installSystemService(statePath); err != nil {
+		log.Printf("daemon auto-migration skipped/failed: %v", err)
+		return
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if next, ok := getDaemonStatus(daemonURL); ok && next.Version == engine.Version {
+			log.Printf("PeerGate daemon migrated to v%s (future app updates will be silent)", next.Version)
+			if !wasRunning && next.Running {
+				_ = postDaemon(daemonURL+"/api/down", nil)
+			}
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func envOr(k, fallback string) string {
