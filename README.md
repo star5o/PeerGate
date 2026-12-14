@@ -4,7 +4,10 @@
 
 ## 核心特性
 
-- **零 Clash / 代理 TUN 冲突**：所有客户端（macOS / Windows / Linux / Android）仅注入自定义覆盖网段路由，**绝不接管系统 DNS、绝不注入 `0.0.0.0/0`**。
+- **零 Clash / 代理 TUN 冲突 & 托管 `*.pg` 主机名**：所有客户端（macOS / Windows / Linux / Android）仅注入自定义覆盖网段与已审批子网路由，**绝不接管系统 DNS、绝不注入 `0.0.0.0/0`**；客户端自动维护系统 hosts 文件的 `# PeerGate` 托管区块（支持直接 `ssh gpu-01.pg`），零 DNS 冲突。
+- **完整多用户账号与成员自助门户**：支持 `Owner / Admin / Member` 三级角色、密码登录与可选 **OIDC / GitHub SSO**；普通成员登录自助门户仅见自己名下设备与被授权节点，可自助接入/解绑设备；支持**新设备入网审批**、**登录防爆破限流**与**完整管理操作审计日志**。
+- **Subnet Router 子网转发**：支持节点广播背后私网段（`--advertise-routes 192.168.1.0/24`），经管理员审批后可配合 `dst_type=cidr` ACL 细粒度放行内网设备（路由器 / NAS / IPMI），严禁 `0.0.0.0/0`。
+- **一键系统服务**：内置 `peergate service install / uninstall`（自动注册 macOS `launchd`、Linux `systemd`、Windows Service），开机自启且桌面端自动附着，免手动 `sudo`。
 - **自定义私网 CIDR**：支持任意 RFC 1918（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）与 CGNAT（`100.64.0.0/10`）私有地址段（`/16–/29`），内置常见家用路由器网段冲突提醒与在线 CIDR 迁移（自动重映射节点 IP）。
 - **端到端 WireGuard + 无状态零 SNAT 中继**：中继节点仅做无状态 L4 密文帧转发，目标主机始终看到访问者的真实虚拟源 IP；边缘 WSS 中继（`31443/tcp`）支持自签 ECDSA 证书 SHA-256 指纹固定，无需独立域名与额外证书配置。
 - **进程内有状态 ACL 与实时连接审计**：无需修改宿主机 `iptables` / `nftables` / `ufw` 或路由器防火墙；控制台修改规则或禁用设备 `<1s` 热生效并立即掐断违规连接；实时与历史审计完整展示「谁连了谁的哪个端口、实际路径、命中规则与流量」。
@@ -73,9 +76,13 @@ PEERGATE_RELAY_SECRET="<relay-secret>" ./deploy/deploy-relay.sh <relay-ssh-host>
 ### 4. 客户端接入（CLI / 桌面端 / Android）
 在控制台「成员与邀请」生成邀请码（`PG-XXXX-XXXX`）与二维码：
 ```bash
-# CLI 入网并启动
+# CLI 入网、一键安装开机自启系统服务（launchd / systemd / Windows Service）
 peergate join --server https://pg.example.com --code PG-XXXX-XXXX --name my-laptop
-sudo peergate daemon --open
+sudo peergate service install
+peergate service status
+
+# 可选：作为 Subnet Router 广播背后内网段（需在控制台批准后生效）
+peergate routes set 192.168.1.0/24
 
 # 常用 CLI 控制命令
 peergate status

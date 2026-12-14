@@ -108,7 +108,27 @@ class PeerGateVpnService : VpnService() {
                 .setSession("PeerGate")
                 .setMtu(1280)
                 .addAddress(overlayIP, prefixLen)
-                .addRoute(netAddr, prefixLen) // Strictly ONLY overlay CIDR; NO 0.0.0.0/0, NO DNS!
+                .addRoute(netAddr, prefixLen) // Strictly ONLY overlay CIDR + approved peer subnets; NO 0.0.0.0/0, NO DNS!
+
+            val peersArr = cfg.optJSONArray("peers")
+            if (peersArr != null) {
+                for (i in 0 until peersArr.length()) {
+                    val peerObj = peersArr.optJSONObject(i) ?: continue
+                    val routesArr = peerObj.optJSONArray("approved_routes") ?: continue
+                    for (j in 0 until routesArr.length()) {
+                        val sub = routesArr.optString(j)
+                        val sp = sub.split("/")
+                        val sAddr = sp.getOrNull(0) ?: continue
+                        val sLen = sp.getOrNull(1)?.toIntOrNull() ?: continue
+                        if (sLen in 8..32) {
+                            try {
+                                builder.addRoute(sAddr, sLen)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                }
+            }
 
             try {
                 builder.addDisallowedApplication(packageName)

@@ -22,6 +22,8 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/star5o/peergate/pkg/acl"
+	"github.com/star5o/peergate/pkg/cidr"
+	"github.com/star5o/peergate/pkg/hosts"
 	"github.com/star5o/peergate/pkg/protocol"
 	"github.com/star5o/peergate/pkg/transport"
 	"golang.zx2c4.com/wireguard/device"
@@ -29,20 +31,22 @@ import (
 )
 
 const (
-	Version    = "0.1.0"
+	Version    = "0.2.0"
 	DefaultMTU = 1280
 )
 
 // PersistedState is stored locally with mode 0600 (never logged or returned with private key).
 type PersistedState struct {
-	ServerURL    string                     `json:"server_url"`
-	NodeID       string                     `json:"node_id"`
-	NodeName     string                     `json:"node_name"`
-	NodeToken    string                     `json:"node_token"`
-	PrivateKey   string                     `json:"private_key"`
-	PublicKey    string                     `json:"public_key"`
-	Mode         string                     `json:"mode"`
-	CachedBundle *protocol.NodeConfigBundle `json:"cached_bundle,omitempty"`
+	ServerURL        string                     `json:"server_url"`
+	NodeID           string                     `json:"node_id"`
+	NodeName         string                     `json:"node_name"`
+	NodeToken        string                     `json:"node_token"`
+	PrivateKey       string                     `json:"private_key"`
+	PublicKey        string                     `json:"public_key"`
+	Mode             string                     `json:"mode"`
+	AdvertisedRoutes []string                   `json:"advertised_routes,omitempty"`
+	ManageHosts      *bool                      `json:"manage_hosts,omitempty"`
+	CachedBundle     *protocol.NodeConfigBundle `json:"cached_bundle,omitempty"`
 }
 
 // Options configures an Engine instance.
@@ -56,6 +60,9 @@ type Options struct {
 	Protector       transport.SocketProtector
 	DisableDirect   bool
 	DisableUDP      bool
+	ManageHosts     *bool    // Nil = enabled by default when !SkipIfaceConfig
+	HostsPath       string   // Optional override (tests)
+	AdvertiseRoutes []string // Optional initial LAN subnets to advertise
 	ProbeInterval   time.Duration
 	HeartbeatPeriod time.Duration
 	Logf            func(format string, args ...any)
@@ -63,61 +70,70 @@ type Options struct {
 
 // PeerStatusView combines control-plane metadata with live transport telemetry for UI & CLI.
 type PeerStatusView struct {
-	NodeID       string  `json:"node_id"`
-	Name         string  `json:"name"`
-	Username     string  `json:"username"`
-	OverlayIP    string  `json:"overlay_ip"`
-	OS           string  `json:"os"`
-	Role         string  `json:"role"`
-	Online       bool    `json:"online"`
-	AllowedPorts string  `json:"allowed_ports"`
-	PathType     string  `json:"path_type"`
-	Endpoint     string  `json:"endpoint"`
-	RTTMs        float64 `json:"rtt_ms"`
-	TxBytes      uint64  `json:"tx_bytes"`
-	RxBytes      uint64  `json:"rx_bytes"`
+	NodeID         string   `json:"node_id"`
+	Name           string   `json:"name"`
+	Hostname       string   `json:"hostname"`
+	Username       string   `json:"username"`
+	OverlayIP      string   `json:"overlay_ip"`
+	ApprovedRoutes []string `json:"approved_routes,omitempty"`
+	OS             string   `json:"os"`
+	Role           string   `json:"role"`
+	Online         bool     `json:"online"`
+	AllowedPorts   string   `json:"allowed_ports"`
+	PathType       string   `json:"path_type"`
+	Endpoint       string   `json:"endpoint"`
+	RTTMs          float64  `json:"rtt_ms"`
+	TxBytes        uint64   `json:"tx_bytes"`
+	RxBytes        uint64   `json:"rx_bytes"`
 }
 
-// StatusSnapshot is returned by Engine.Status() for CLI, Magpie Desktop UI, and Android UI.
+// StatusSnapshot is returned by Engine.Status() for CLI, Desktop UI, and Android UI.
 type StatusSnapshot struct {
-	Running         bool                  `json:"running"`
-	ControlOnline   bool                  `json:"control_online"`
-	Joined          bool                  `json:"joined"`
-	ServerURL       string                `json:"server_url"`
-	NetworkID       string                `json:"network_id"`
-	NetworkName     string                `json:"network_name"`
-	NetworkCIDR     string                `json:"network_cidr"`
-	NodeID          string                `json:"node_id"`
-	NodeName        string                `json:"node_name"`
-	OverlayIP       string                `json:"overlay_ip"`
-	Role            string                `json:"role"`
-	Mode            string                `json:"mode"`
-	PrimaryPath     string                `json:"primary_path"`
-	AvgRTTMs        float64               `json:"avg_rtt_ms"`
-	DirectPort      uint16                `json:"direct_port"`
-	DirectEndpoints []string              `json:"direct_endpoints"`
-	TxBytes         uint64                `json:"tx_bytes"`
-	RxBytes         uint64                `json:"rx_bytes"`
-	ConfigVersion   int64                 `json:"config_version"`
-	LastError       string                `json:"last_error,omitempty"`
-	Peers           []PeerStatusView      `json:"peers"`
-	Relays          []protocol.RelayInfo  `json:"relays"`
-	ActiveFlows     []protocol.FlowEvent  `json:"active_flows"`
+	Running          bool                 `json:"running"`
+	ControlOnline    bool                 `json:"control_online"`
+	Joined           bool                 `json:"joined"`
+	Approved         bool                 `json:"approved"`
+	ServerURL        string               `json:"server_url"`
+	NetworkID        string               `json:"network_id"`
+	NetworkName      string               `json:"network_name"`
+	NetworkCIDR      string               `json:"network_cidr"`
+	HostDomain       string               `json:"host_domain"`
+	NodeID           string               `json:"node_id"`
+	NodeName         string               `json:"node_name"`
+	Hostname         string               `json:"hostname"`
+	OverlayIP        string               `json:"overlay_ip"`
+	Role             string               `json:"role"`
+	Mode             string               `json:"mode"`
+	PrimaryPath      string               `json:"primary_path"`
+	AvgRTTMs         float64              `json:"avg_rtt_ms"`
+	DirectPort       uint16               `json:"direct_port"`
+	DirectEndpoints  []string             `json:"direct_endpoints"`
+	AdvertisedRoutes []string             `json:"advertised_routes"`
+	ApprovedRoutes   []string             `json:"approved_routes"`
+	ManageHosts      bool                 `json:"manage_hosts"`
+	TxBytes          uint64               `json:"tx_bytes"`
+	RxBytes          uint64               `json:"rx_bytes"`
+	ConfigVersion    int64                `json:"config_version"`
+	LastError        string               `json:"last_error,omitempty"`
+	Peers            []PeerStatusView     `json:"peers"`
+	Relays           []protocol.RelayInfo `json:"relays"`
+	ActiveFlows      []protocol.FlowEvent `json:"active_flows"`
 }
 
 // Engine manages a complete PeerGate node lifecycle: WG data plane, multi-transport routing,
-// stateful ACL/audit, control-plane WS sync, and offline resilience cache.
+// stateful ACL/audit, Subnet Router, managed /etc/hosts, control-plane WS sync, and offline cache.
 type Engine struct {
 	opts Options
 
-	mu            sync.RWMutex
-	state         PersistedState
-	running       bool
-	controlOnline bool
-	lastErr       string
-	appliedIP     string
-	appliedCIDR   string
-	ifaceName     string
+	mu                sync.RWMutex
+	state             PersistedState
+	running           bool
+	controlOnline     bool
+	lastErr           string
+	appliedIP         string
+	appliedCIDR       string
+	appliedPeerRoutes []string
+	ifaceName         string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -158,6 +174,11 @@ func New(opts Options) *Engine {
 		acl:  acl.NewEngine(),
 	}
 	e.loadState()
+	if len(opts.AdvertiseRoutes) > 0 {
+		if clean, err := cidr.ValidateSubnetRoutes(opts.AdvertiseRoutes); err == nil {
+			e.state.AdvertisedRoutes = clean
+		}
+	}
 	return e
 }
 
@@ -265,15 +286,19 @@ func (e *Engine) Join(ctx context.Context, serverURL, inviteCode, nodeName, pref
 	}
 
 	e.mu.Lock()
+	prevRoutes := e.state.AdvertisedRoutes
+	prevManageHosts := e.state.ManageHosts
 	e.state = PersistedState{
-		ServerURL:    serverURL,
-		NodeID:       jr.NodeID,
-		NodeName:     jr.NodeName,
-		NodeToken:    jr.NodeToken,
-		PrivateKey:   kp.PrivateKey,
-		PublicKey:    kp.PublicKey,
-		Mode:         protocol.ModeAuto,
-		CachedBundle: jr.Config,
+		ServerURL:        serverURL,
+		NodeID:           jr.NodeID,
+		NodeName:         jr.NodeName,
+		NodeToken:        jr.NodeToken,
+		PrivateKey:       kp.PrivateKey,
+		PublicKey:        kp.PublicKey,
+		Mode:             protocol.ModeAuto,
+		AdvertisedRoutes: prevRoutes,
+		ManageHosts:      prevManageHosts,
+		CachedBundle:     jr.Config,
 	}
 	err = e.saveStateLocked()
 	e.mu.Unlock()
@@ -286,15 +311,19 @@ func (e *Engine) Join(ctx context.Context, serverURL, inviteCode, nodeName, pref
 // ConfigureDirect sets credentials directly (useful for admin pre-created nodes or tests).
 func (e *Engine) ConfigureDirect(serverURL, nodeID, nodeName, nodeToken string, kp protocol.KeyPair, initialBundle *protocol.NodeConfigBundle) error {
 	e.mu.Lock()
+	prevRoutes := e.state.AdvertisedRoutes
+	prevManageHosts := e.state.ManageHosts
 	e.state = PersistedState{
-		ServerURL:    strings.TrimRight(strings.TrimSpace(serverURL), "/"),
-		NodeID:       nodeID,
-		NodeName:     nodeName,
-		NodeToken:    nodeToken,
-		PrivateKey:   kp.PrivateKey,
-		PublicKey:    kp.PublicKey,
-		Mode:         protocol.ModeAuto,
-		CachedBundle: initialBundle,
+		ServerURL:        strings.TrimRight(strings.TrimSpace(serverURL), "/"),
+		NodeID:           nodeID,
+		NodeName:         nodeName,
+		NodeToken:        nodeToken,
+		PrivateKey:       kp.PrivateKey,
+		PublicKey:        kp.PublicKey,
+		Mode:             protocol.ModeAuto,
+		AdvertisedRoutes: prevRoutes,
+		ManageHosts:      prevManageHosts,
+		CachedBundle:     initialBundle,
 	}
 	err := e.saveStateLocked()
 	e.mu.Unlock()
@@ -445,18 +474,94 @@ func (e *Engine) Stop() {
 	e.controlOnline = false
 	cancel := e.cancel
 	wgDev := e.wgDev
+	ifaceName := e.ifaceName
+	prevRoutes := e.appliedPeerRoutes
+	skipCfg := e.opts.SkipIfaceConfig
+	manageHosts := e.shouldManageHostsLocked()
+	hostsPath := e.opts.HostsPath
 	e.wgDev = nil
 	e.bind = nil
 	e.tunDev = nil
 	e.appliedIP = ""
 	e.appliedCIDR = ""
+	e.appliedPeerRoutes = nil
 	e.mu.Unlock()
 
+	if !skipCfg && len(prevRoutes) > 0 && ifaceName != "" {
+		_ = syncSubnetRoutes(ifaceName, "", prevRoutes, nil)
+	}
+	if !skipCfg && manageHosts {
+		_ = hosts.Remove(hostsPath)
+	}
 	if cancel != nil {
 		cancel()
 	}
 	if wgDev != nil {
 		wgDev.Close()
+	}
+}
+
+func (e *Engine) shouldManageHostsLocked() bool {
+	if e.state.ManageHosts != nil {
+		return *e.state.ManageHosts
+	}
+	if e.opts.ManageHosts != nil {
+		return *e.opts.ManageHosts
+	}
+	return true
+}
+
+// SetAdvertisedRoutes updates the LAN subnets this node advertises to the control plane as a Subnet Router.
+func (e *Engine) SetAdvertisedRoutes(routes []string) error {
+	clean, err := cidr.ValidateSubnetRoutes(routes)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.state.AdvertisedRoutes = clean
+	err = e.saveStateLocked()
+	e.mu.Unlock()
+	return err
+}
+
+// SetManageHosts enables or disables automatic /etc/hosts management (zero DNS / Clash conflict).
+func (e *Engine) SetManageHosts(enabled bool) error {
+	e.mu.Lock()
+	v := enabled
+	e.state.ManageHosts = &v
+	err := e.saveStateLocked()
+	skipCfg := e.opts.SkipIfaceConfig
+	hostsPath := e.opts.HostsPath
+	bundle := e.state.CachedBundle
+	running := e.running
+	e.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !skipCfg {
+		if !enabled {
+			_ = hosts.Remove(hostsPath)
+		} else if running && bundle != nil {
+			e.syncHostsFromBundle(bundle, hostsPath)
+		}
+	}
+	return nil
+}
+
+func (e *Engine) syncHostsFromBundle(b *protocol.NodeConfigBundle, hostsPath string) {
+	if b == nil || !b.Approved {
+		_ = hosts.Remove(hostsPath)
+		return
+	}
+	entries := make([]hosts.Entry, 0, len(b.Peers)+1)
+	if b.OverlayIP != "" && b.NodeName != "" {
+		entries = append(entries, hosts.Entry{IP: b.OverlayIP, Name: b.NodeName})
+	}
+	for _, p := range b.Peers {
+		entries = append(entries, hosts.Entry{IP: p.OverlayIP, Name: p.Name})
+	}
+	if err := hosts.Sync(hostsPath, b.HostDomain, entries); err != nil {
+		e.opts.Logf("managed hosts sync warning (non-fatal): %v", err)
 	}
 }
 
@@ -509,18 +614,26 @@ func (e *Engine) Status() StatusSnapshot {
 	e.mu.RUnlock()
 
 	snap := StatusSnapshot{
-		Running:       running,
-		ControlOnline: ctrlOnline,
-		Joined:        st.NodeToken != "",
-		ServerURL:     st.ServerURL,
-		NodeID:        st.NodeID,
-		NodeName:      st.NodeName,
-		Mode:          st.Mode,
-		PrimaryPath:   protocol.PathNone,
-		LastError:     lastErr,
-		Peers:         []PeerStatusView{},
-		Relays:        []protocol.RelayInfo{},
-		ActiveFlows:   []protocol.FlowEvent{},
+		Running:          running,
+		ControlOnline:    ctrlOnline,
+		Joined:           st.NodeToken != "",
+		Approved:         true,
+		ServerURL:        st.ServerURL,
+		HostDomain:       hosts.DefaultDomain,
+		NodeID:           st.NodeID,
+		NodeName:         st.NodeName,
+		Mode:             st.Mode,
+		PrimaryPath:      protocol.PathNone,
+		AdvertisedRoutes: append([]string{}, st.AdvertisedRoutes...),
+		ApprovedRoutes:   []string{},
+		ManageHosts:      e.shouldManageHostsLocked(),
+		LastError:        lastErr,
+		Peers:            []PeerStatusView{},
+		Relays:           []protocol.RelayInfo{},
+		ActiveFlows:      []protocol.FlowEvent{},
+	}
+	if snap.AdvertisedRoutes == nil {
+		snap.AdvertisedRoutes = []string{}
 	}
 	if snap.Mode == "" {
 		snap.Mode = protocol.ModeAuto
@@ -545,22 +658,36 @@ func (e *Engine) Status() StatusSnapshot {
 		snap.NetworkID = b.NetworkID
 		snap.NetworkName = b.NetworkName
 		snap.NetworkCIDR = b.NetworkCIDR
+		if b.HostDomain != "" {
+			snap.HostDomain = b.HostDomain
+		}
+		snap.Hostname = hosts.Hostname(b.NodeName, snap.HostDomain)
 		snap.OverlayIP = b.OverlayIP
 		snap.Role = b.Role
+		snap.Approved = b.Approved
+		if len(b.ApprovedRoutes) > 0 {
+			snap.ApprovedRoutes = append([]string{}, b.ApprovedRoutes...)
+		}
 		snap.ConfigVersion = b.ConfigVersion
 		snap.Relays = b.Relays
 
 		for _, p := range b.Peers {
+			hn := p.Hostname
+			if hn == "" {
+				hn = hosts.Hostname(p.Name, snap.HostDomain)
+			}
 			pv := PeerStatusView{
-				NodeID:       p.NodeID,
-				Name:         p.Name,
-				Username:     p.Username,
-				OverlayIP:    p.OverlayIP,
-				OS:           p.OS,
-				Role:         p.Role,
-				Online:       p.Online,
-				AllowedPorts: p.AllowedPorts,
-				PathType:     protocol.PathNone,
+				NodeID:         p.NodeID,
+				Name:           p.Name,
+				Hostname:       hn,
+				Username:       p.Username,
+				OverlayIP:      p.OverlayIP,
+				ApprovedRoutes: p.ApprovedRoutes,
+				OS:             p.OS,
+				Role:           p.Role,
+				Online:         p.Online,
+				AllowedPorts:   p.AllowedPorts,
+				PathType:       protocol.PathNone,
 			}
 			if pt, ok := peerTelemetry[p.NodeID]; ok {
 				pv.PathType = pt.PathType
@@ -590,6 +717,14 @@ func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
 	skipCfg := e.opts.SkipIfaceConfig
 	prevIP := e.appliedIP
 	prevCIDR := e.appliedCIDR
+	prevPeerRoutes := e.appliedPeerRoutes
+	manageHosts := e.shouldManageHostsLocked()
+	hostsPath := e.opts.HostsPath
+	if !b.Approved {
+		e.lastErr = "设备等待管理员审批中（批准后自动恢复互通）"
+	} else if strings.Contains(e.lastErr, "等待管理员审批") {
+		e.lastErr = ""
+	}
 	e.mu.Unlock()
 
 	if !skipCfg && ifaceName != "" && (b.OverlayIP != prevIP || b.NetworkCIDR != prevCIDR) {
@@ -603,8 +738,40 @@ func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
 		e.mu.Unlock()
 	}
 
-	// Update in-process stateful ACL immediately (evicting revoked active flows in <1ms!).
+	// Collect all approved LAN subnets reachable through peers (Subnet Router clients).
+	newPeerRoutes := make([]string, 0)
+	seenRoute := map[string]struct{}{}
+	for _, p := range b.Peers {
+		for _, r := range p.ApprovedRoutes {
+			if _, ok := seenRoute[r]; !ok {
+				seenRoute[r] = struct{}{}
+				newPeerRoutes = append(newPeerRoutes, r)
+			}
+		}
+	}
+	if !skipCfg && ifaceName != "" {
+		if err := syncSubnetRoutes(ifaceName, b.OverlayIP, prevPeerRoutes, newPeerRoutes); err != nil {
+			e.opts.Logf("subnet route sync warning: %v", err)
+		} else {
+			e.mu.Lock()
+			e.appliedPeerRoutes = newPeerRoutes
+			e.mu.Unlock()
+		}
+		if len(b.ApprovedRoutes) > 0 {
+			if err := enableIPForwarding(); err != nil {
+				e.opts.Logf("enable IP forwarding warning (non-fatal): %v", err)
+			}
+		}
+	}
+
+	// Zero-Clash-conflict managed /etc/hosts sync (never touches system DNS).
+	if !skipCfg && manageHosts {
+		e.syncHostsFromBundle(b, hostsPath)
+	}
+
+	// Update in-process stateful ACL immediately (including Subnet Router approved routes!).
 	if e.acl != nil {
+		e.acl.SetApprovedRoutes(b.ApprovedRoutes)
 		killed := e.acl.UpdatePolicy(b.NodeID, b.NodeName, b.OverlayIP, b.DefaultAction, b.InboundRules, b.Peers)
 		if killed > 0 {
 			e.opts.Logf("ACL hot-reload evicted %d active flow(s)", killed)
@@ -616,7 +783,7 @@ func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
 		bind.ApplyConfig(b.Peers, b.Relays, b.RelayTicket)
 	}
 
-	// Sync WireGuard UAPI peers cleanly (least-privilege: ONLY peers in bundle!).
+	// Sync WireGuard UAPI peers cleanly (least-privilege: ONLY peers & approved subnets in bundle!).
 	if wgDev != nil {
 		var sb strings.Builder
 		sb.WriteString("replace_peers=true\n")
@@ -628,6 +795,9 @@ func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
 			sb.WriteString("public_key=" + pubHex + "\n")
 			sb.WriteString("endpoint=pg:" + pubHex + "\n")
 			sb.WriteString("allowed_ip=" + p.OverlayIP + "/32\n")
+			for _, sub := range p.ApprovedRoutes {
+				sb.WriteString("allowed_ip=" + sub + "\n")
+			}
 			sb.WriteString("persistent_keepalive_interval=25\n")
 		}
 		if err := wgDev.IpcSet(sb.String()); err != nil {
@@ -767,6 +937,7 @@ func (e *Engine) sendTelemetry(sendJSON func(any) error) error {
 	e.mu.RLock()
 	bind := e.bind
 	mode := e.state.Mode
+	advRoutes := append([]string{}, e.state.AdvertisedRoutes...)
 	var overlayCIDR string
 	if e.state.CachedBundle != nil {
 		overlayCIDR = e.state.CachedBundle.NetworkCIDR
@@ -774,10 +945,11 @@ func (e *Engine) sendTelemetry(sendJSON func(any) error) error {
 	e.mu.RUnlock()
 
 	hb := protocol.NodeHeartbeat{
-		OS:      runtime.GOOS,
-		Arch:    runtime.GOARCH,
-		Version: Version,
-		Mode:    mode,
+		OS:               runtime.GOOS,
+		Arch:             runtime.GOARCH,
+		Version:          Version,
+		Mode:             mode,
+		AdvertisedRoutes: advRoutes,
 	}
 	if bind != nil {
 		hb.DirectEndpoints = discoverDirectEndpoints(bind.DirectPort(), overlayCIDR)

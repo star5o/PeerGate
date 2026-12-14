@@ -47,7 +47,9 @@ import org.json.JSONObject
 
 data class PeerItemUI(
     val name: String,
+    val hostname: String,
     val ip: String,
+    val subnets: String,
     val online: Boolean,
     val path: String,
     val rttMs: Double,
@@ -264,7 +266,11 @@ fun PeerGateScreen() {
                                         .background(if (p.online) Color(0xFF189A58) else Color(0xFF9CA3AF))
                                 )
                                 Column {
-                                    Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    Text(
+                                        if (p.hostname.isNotBlank()) "${p.name} (${p.hostname})" else p.name,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                    )
                                     Text(
                                         "${p.ip}  ·  ${pathLabel(p.path)}${if (p.rttMs > 0) " (${String.format("%.0f", p.rttMs)}ms)" else ""}",
                                         fontFamily = FontFamily.Monospace,
@@ -273,6 +279,9 @@ fun PeerGateScreen() {
                                     )
                                     if (p.ports.isNotBlank()) {
                                         Text("允许端口: ${p.ports}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    if (p.subnets.isNotBlank()) {
+                                        Text("转发子网: ${p.subnets}", fontSize = 11.sp, color = Color(0xFF189A58))
                                     }
                                 }
                             }
@@ -383,10 +392,18 @@ private fun readStatus(ctx: Context): StatusUI {
         val peers = buildList {
             for (i in 0 until arr.length()) {
                 val p = arr.getJSONObject(i)
+                val subArr = p.optJSONArray("approved_routes")
+                val subs = buildList {
+                    if (subArr != null) {
+                        for (j in 0 until subArr.length()) add(subArr.optString(j))
+                    }
+                }.joinToString(", ")
                 add(
                     PeerItemUI(
                         name = p.optString("name"),
+                        hostname = p.optString("hostname", ""),
                         ip = p.optString("overlay_ip"),
+                        subnets = subs,
                         online = p.optBoolean("online"),
                         path = p.optString("path_type", "offline"),
                         rttMs = p.optDouble("rtt_ms", 0.0),

@@ -25,6 +25,7 @@ export function CommandPalette({ open, onClose, onNavigate, nodes }: Props) {
     { label: '前往 权限矩阵 (ACL)', hint: 'ACL', run: () => onNavigate('acl') },
     { label: '前往 成员与生成邀请码', hint: 'Invites', run: () => onNavigate('users') },
     { label: '前往 连接审计（谁连了谁）', hint: 'Flow Audit', run: () => onNavigate('flows') },
+    { label: '前往 管理操作审计日志', hint: 'Audit Log', run: () => onNavigate('audit') },
     { label: '前往 中继节点管理', hint: 'Relays', run: () => onNavigate('relays') },
     { label: '前往 自定义网络与 CIDR', hint: 'CIDR', run: () => onNavigate('networks') },
     { label: '前往 系统设置', hint: 'Settings', run: () => onNavigate('settings') },

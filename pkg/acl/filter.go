@@ -109,20 +109,23 @@ type trackedFlow struct {
 }
 
 type compiledEntry struct {
-	rule  protocol.CompiledRule
-	srcIP netip.Addr
-	anyIP bool
+	rule         protocol.CompiledRule
+	srcIP        netip.Addr
+	anyIP        bool
+	dstPrefix    netip.Prefix
+	hasDstPrefix bool
 }
 
 // Engine implements an in-process, zero-firewall-mutation stateful ACL filter and flow auditor.
 type Engine struct {
-	mu            sync.RWMutex
-	localNodeID   string
-	localName     string
-	localIP       netip.Addr
-	defaultAction string // "deny" | "allow"
-	rules         []compiledEntry
-	peers         map[netip.Addr]PeerMeta
+	mu             sync.RWMutex
+	localNodeID    string
+	localName      string
+	localIP        netip.Addr
+	approvedRoutes []netip.Prefix
+	defaultAction  string // "deny" | "allow"
+	rules          []compiledEntry
+	peers          map[netip.Addr]PeerMeta
 
 	inboundFlows  map[connKey]*trackedFlow
 	outboundFlows map[connKey]*trackedFlow
@@ -141,6 +144,19 @@ func NewEngine() *Engine {
 		blockedEvents: make(map[connKey]*trackedFlow),
 		nowFn:         time.Now,
 	}
+}
+
+// SetApprovedRoutes registers the LAN subnets this node is approved to forward as a Subnet Router.
+func (e *Engine) SetApprovedRoutes(routes []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	prefixes := make([]netip.Prefix, 0, len(routes))
+	for _, r := range routes {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(r)); err == nil && p.Addr().Is4() {
+			prefixes = append(prefixes, p.Masked())
+		}
+	}
+	e.approvedRoutes = prefixes
 }
 
 // UpdatePolicy atomically hot-reloads ACL rules and immediately evicts any existing inbound flows
@@ -176,6 +192,14 @@ func (e *Engine) UpdatePolicy(localNodeID, localName, localIPStr, defaultAction 
 		} else {
 			continue
 		}
+		if strings.TrimSpace(r.DstCIDR) != "" {
+			if p, err := netip.ParsePrefix(strings.TrimSpace(r.DstCIDR)); err == nil && p.Addr().Is4() {
+				entry.dstPrefix = p.Masked()
+				entry.hasDstPrefix = true
+			} else {
+				continue
+			}
+		}
 		compiled = append(compiled, entry)
 	}
 	e.rules = compiled
@@ -184,7 +208,7 @@ func (e *Engine) UpdatePolicy(localNodeID, localName, localIPStr, defaultAction 
 	killed := 0
 	now := e.nowFn()
 	for k, fl := range e.inboundFlows {
-		allowed, ruleName := e.evalLocked(k.srcIP, k.proto, k.dstPort)
+		allowed, ruleName := e.evalLocked(k.srcIP, k.dstIP, k.proto, k.dstPort)
 		if !allowed {
 			fl.active = false
 			fl.lastSeen = now
@@ -255,16 +279,20 @@ func (e *Engine) CheckInbound(pkt []byte, pathType string) (bool, string) {
 		return true, inFl.ruleName
 	}
 
-	// 3. Evaluate inbound ACL policy.
-	allowed, ruleName := e.evalLocked(meta.SrcIP, meta.Protocol, meta.DstPort)
+	// 3. Evaluate inbound ACL policy (supports local overlay IP and approved Subnet Router CIDRs).
+	allowed, ruleName := e.evalLocked(meta.SrcIP, meta.DstIP, meta.Protocol, meta.DstPort)
 	srcMeta := e.lookupPeerLocked(meta.SrcIP)
+	dstName := e.localName
+	if e.localIP.IsValid() && meta.DstIP != e.localIP {
+		dstName = fmt.Sprintf("%s -> %s", e.localName, meta.DstIP.String())
+	}
 	if allowed {
 		fl := &trackedFlow{
 			key:       key,
 			srcNodeID: srcMeta.NodeID,
 			srcName:   srcMeta.Name,
 			dstNodeID: e.localNodeID,
-			dstName:   e.localName,
+			dstName:   dstName,
 			action:    "allowed",
 			ruleName:  ruleName,
 			pathType:  pathType,
@@ -301,7 +329,7 @@ func (e *Engine) CheckInbound(pkt []byte, pathType string) (bool, string) {
 				srcNodeID: srcMeta.NodeID,
 				srcName:   srcMeta.Name,
 				dstNodeID: e.localNodeID,
-				dstName:   e.localName,
+				dstName:   dstName,
 				action:    "blocked",
 				ruleName:  ruleName,
 				pathType:  pathType,
@@ -428,10 +456,30 @@ func (e *Engine) SnapshotFlows(drainReported bool) []protocol.FlowEvent {
 	return events
 }
 
-func (e *Engine) evalLocked(srcIP netip.Addr, proto string, dstPort uint16) (bool, string) {
+func (e *Engine) isApprovedSubnetLocked(dstIP netip.Addr) bool {
+	for _, p := range e.approvedRoutes {
+		if p.Contains(dstIP) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) evalLocked(srcIP, dstIP netip.Addr, proto string, dstPort uint16) (bool, string) {
+	isSubnetDst := e.localIP.IsValid() && dstIP != e.localIP
+	if isSubnetDst && !e.isApprovedSubnetLocked(dstIP) {
+		return false, "unapproved-subnet"
+	}
 	for _, entry := range e.rules {
 		if !entry.anyIP && entry.srcIP != srcIP {
 			continue
+		}
+		if entry.hasDstPrefix {
+			if !entry.dstPrefix.Contains(dstIP) {
+				continue
+			}
+		} else if isSubnetDst {
+			// Node-targeted rule applies to approved subnets behind this router only when rule has no narrower DstCIDR.
 		}
 		if !matchProtocol(entry.rule.Protocols, proto) {
 			continue

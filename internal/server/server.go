@@ -24,7 +24,7 @@ import (
 	"github.com/star5o/peergate/pkg/protocol"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 type nodeConn struct {
 	nodeID    string
@@ -63,12 +63,14 @@ func (nc *nodeConn) close() {
 	nc.mu.Unlock()
 }
 
-// Server is the Hong Kong Control Plane + built-in HK WSS Relay + Web Console.
+// Server is the PeerGate Control Plane + built-in Fallback WSS Relay + Web Console.
 type Server struct {
 	store         *store.Store
 	relayHub      *relay.Hub
 	publicBaseURL string
 	uiFS          fs.FS
+	limiter       *loginRateLimiter
+	oidcStates    *oidcStateStore
 
 	mu       sync.RWMutex
 	conns    map[string]*nodeConn // nodeID -> live control WS
@@ -83,6 +85,8 @@ func New(st *store.Store, publicBaseURL string, uiFS fs.FS) *Server {
 		relayHub:      relay.NewHub(st.RelaySecret()),
 		publicBaseURL: strings.TrimRight(strings.TrimSpace(publicBaseURL), "/"),
 		uiFS:          uiFS,
+		limiter:       newLoginRateLimiter(5, 10*time.Minute, 10*time.Minute),
+		oidcStates:    newOIDCStateStore(),
 		conns:         make(map[string]*nodeConn),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  65536,
@@ -140,15 +144,25 @@ func (s *Server) Handler() http.Handler {
 
 	// Public & Node endpoints
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/auth/providers", s.handleAuthProviders)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
+	mux.HandleFunc("GET /api/v1/auth/oidc/start", s.handleOIDCStart)
+	mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handleOIDCCallback)
+	mux.HandleFunc("POST /api/v1/auth/change-password", s.requireAuth(s.handleChangePassword))
 	mux.HandleFunc("POST /api/v1/join", s.handleJoin)
 	mux.HandleFunc("GET /api/v1/node/config", s.handleNodeConfig)
 	mux.HandleFunc("GET /ws/node", s.handleNodeWS)
 	mux.HandleFunc("GET /ws/relay", s.relayHub.ServeWS)
 
-	// Admin endpoints
+	// Member Self-Service Portal endpoints (any authenticated non-disabled user)
+	mux.HandleFunc("GET /api/v1/me/portal", s.requireAuth(s.handleMemberPortal))
+	mux.HandleFunc("POST /api/v1/me/invites", s.requireAuth(s.handleMemberCreateInvite))
+	mux.HandleFunc("PUT /api/v1/me/nodes/{id}", s.requireAuth(s.handleMemberUpdateNode))
+	mux.HandleFunc("DELETE /api/v1/me/nodes/{id}", s.requireAuth(s.handleMemberDeleteNode))
+
+	// Admin endpoints (owner | admin)
 	mux.HandleFunc("GET /api/v1/overview", s.requireAdmin(s.handleOverview))
 	mux.HandleFunc("GET /api/v1/cidr/presets", s.requireAdmin(s.handleCIDRPresets))
 	mux.HandleFunc("POST /api/v1/cidr/validate", s.requireAdmin(s.handleCIDRValidate))
@@ -161,6 +175,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/users", s.requireAdmin(s.handleListUsers))
 	mux.HandleFunc("POST /api/v1/users", s.requireAdmin(s.handleCreateUser))
 	mux.HandleFunc("PUT /api/v1/users/{id}", s.requireAdmin(s.handleUpdateUser))
+	mux.HandleFunc("PUT /api/v1/users/{id}/password", s.requireAdmin(s.handleAdminSetUserPassword))
 	mux.HandleFunc("DELETE /api/v1/users/{id}", s.requireAdmin(s.handleDeleteUser))
 
 	mux.HandleFunc("GET /api/v1/groups", s.requireAdmin(s.handleListGroups))
@@ -170,6 +185,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/nodes", s.requireAdmin(s.handleListNodes))
 	mux.HandleFunc("POST /api/v1/nodes", s.requireAdmin(s.handleCreateNode))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}", s.requireAdmin(s.handleUpdateNode))
+	mux.HandleFunc("POST /api/v1/nodes/{id}/approve", s.requireAdmin(s.handleApproveNode))
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/routes", s.requireAdmin(s.handleApproveNodeRoutes))
 	mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.requireAdmin(s.handleDeleteNode))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/kick", s.requireAdmin(s.handleKickNode))
 
@@ -188,6 +205,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/acl/{id}", s.requireAdmin(s.handleDeleteACL))
 
 	mux.HandleFunc("GET /api/v1/flows", s.requireAdmin(s.handleListFlows))
+	mux.HandleFunc("GET /api/v1/audit", s.requireAdmin(s.handleListAudit))
 	mux.HandleFunc("GET /api/v1/settings", s.requireAdmin(s.handleGetSettings))
 	mux.HandleFunc("PUT /api/v1/settings", s.requireAdmin(s.handleUpdateSettings))
 
@@ -213,58 +231,93 @@ func withCORS(next http.Handler) http.Handler {
 	})
 }
 
-// Auth tokens (HMAC-SHA256 stateless admin token)
+// Auth tokens (HMAC-SHA256 stateless user session tokens supporting Owner / Admin / Member)
 
-func (s *Server) signAdminToken() string {
+func (s *Server) signSessionToken(userID, role string) string {
 	secret, _ := s.store.GetSetting("jwt_secret")
 	exp := time.Now().Add(7 * 24 * time.Hour).Unix()
-	payload := "admin|" + strconv.FormatInt(exp, 10)
+	payload := "v2|" + userID + "|" + role + "|" + strconv.FormatInt(exp, 10)
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(payload))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + sig
 }
 
-func (s *Server) verifyAdminToken(tok string) bool {
+func (s *Server) verifySessionToken(tok string) (userID string, ok bool) {
 	parts := strings.SplitN(strings.TrimSpace(tok), ".", 2)
 	if len(parts) != 2 {
-		return false
+		return "", false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return false
-	}
-	fields := strings.SplitN(string(raw), "|", 2)
-	if len(fields) != 2 || fields[0] != "admin" {
-		return false
-	}
-	exp, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil || time.Now().Unix() > exp {
-		return false
+		return "", false
 	}
 	secret, _ := s.store.GetSetting("jwt_secret")
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(raw)
 	expected := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return hmac.Equal([]byte(expected), []byte(parts[1]))
+	if !hmac.Equal([]byte(expected), []byte(parts[1])) {
+		return "", false
+	}
+	fields := strings.Split(string(raw), "|")
+	if len(fields) == 4 && fields[0] == "v2" {
+		exp, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil || time.Now().Unix() > exp {
+			return "", false
+		}
+		return fields[1], true
+	}
+	// Legacy v1 token compatibility ("admin|<exp>")
+	if len(fields) == 2 && fields[0] == "admin" {
+		exp, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || time.Now().Unix() > exp {
+			return "", false
+		}
+		return "usr-admin", true
+	}
+	return "", false
 }
 
-func (s *Server) isAdmin(r *http.Request) bool {
+func (s *Server) currentUser(r *http.Request) *store.User {
+	var tok string
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		if s.verifyAdminToken(strings.TrimPrefix(auth, "Bearer ")) {
-			return true
+		tok = strings.TrimPrefix(auth, "Bearer ")
+	} else if c, err := r.Cookie("pg_session"); err == nil {
+		tok = c.Value
+	}
+	if tok == "" {
+		return nil
+	}
+	uid, ok := s.verifySessionToken(tok)
+	if !ok {
+		return nil
+	}
+	u, err := s.store.GetUser(uid)
+	if err != nil || u.Disabled {
+		return nil
+	}
+	return u
+}
+
+func (s *Server) requireAuth(fn http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.currentUser(r) == nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
 		}
+		fn(w, r)
 	}
-	if c, err := r.Cookie("pg_session"); err == nil {
-		return s.verifyAdminToken(c.Value)
-	}
-	return false
 }
 
 func (s *Server) requireAdmin(fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.isAdmin(r) {
+		u := s.currentUser(r)
+		if u == nil {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if !store.IsAdminRole(u.Role) {
+			writeError(w, http.StatusForbidden, "forbidden: admin or owner role required")
 			return
 		}
 		fn(w, r)
@@ -334,17 +387,35 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !s.store.VerifyAdminPassword(req.Password) {
-		writeError(w, http.StatusUnauthorized, "密码错误")
+	uname := strings.TrimSpace(req.Username)
+	if uname == "" {
+		uname = "admin"
+	}
+	ipKey := "ip:" + clientIP(r)
+	userKey := "user:" + strings.ToLower(uname)
+	if ok, retry := s.limiter.Check(ipKey, userKey); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		s.audit(r, nil, "auth.login_rate_limited", "user", uname, "retry_after="+strconv.Itoa(retry)+"s")
+		writeError(w, http.StatusTooManyRequests, "登录尝试过于频繁，请 "+strconv.Itoa(retry)+" 秒后重试")
 		return
 	}
-	tok := s.signAdminToken()
+
+	u, err := s.store.AuthenticateUser(uname, req.Password)
+	if err != nil {
+		s.limiter.RecordFailure(ipKey, userKey)
+		s.audit(r, nil, "auth.login_failed", "user", uname, err.Error())
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	s.limiter.Reset(ipKey, userKey)
+	tok := s.signSessionToken(u.ID, u.Role)
 	http.SetCookie(w, &http.Cookie{
 		Name:     "pg_session",
 		Value:    tok,
@@ -353,10 +424,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 24 * 3600,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "authenticated": true})
+	s.audit(r, u, "auth.login", "user", u.ID, "password login")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":         tok,
+		"authenticated": true,
+		"user":          u,
+		"is_admin":      store.IsAdminRole(u.Role),
+	})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if u := s.currentUser(r); u != nil {
+		s.audit(r, u, "auth.logout", "user", u.ID, "")
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:   "pg_session",
 		Value:  "",
@@ -367,11 +447,21 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated": s.isAdmin(r),
-		"version":       Version,
-		"public_url":    s.publicBaseURL,
-	})
+	u := s.currentUser(r)
+	oidc := s.store.GetOIDCConfig(false)
+	resp := map[string]any{
+		"authenticated":     u != nil,
+		"is_admin":          u != nil && store.IsAdminRole(u.Role),
+		"is_owner":          u != nil && store.IsOwnerRole(u.Role),
+		"user":              u,
+		"version":           Version,
+		"public_url":        s.publicBaseURL,
+		"host_domain":       s.store.HostDomain(),
+		"oidc_enabled":      oidc.Enabled && oidc.ClientID != "" && oidc.HasClientSecret,
+		"oidc_provider":     oidc.Provider,
+		"oidc_display_name": oidc.DisplayName,
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
@@ -559,9 +649,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	blockedFlows, _ := s.store.ListFlowEvents(store.FlowFilter{NetworkID: netID, Action: "blocked", Limit: 100})
 
 	onlineNodes := 0
+	pendingNodes := 0
 	var totalTx, totalRx uint64
 	pathDist := map[string]int{}
 	for _, n := range nodes {
+		if !n.Approved {
+			pendingNodes++
+		}
 		if n.Online {
 			onlineNodes++
 			p := n.PrimaryPath
@@ -575,21 +669,24 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":         Version,
-		"public_url":      s.publicBaseURL,
-		"network_id":      netID,
-		"networks":        networks,
-		"total_nodes":     len(nodes),
-		"online_nodes":    onlineNodes,
-		"acl_rules_count": len(rules),
-		"relays_count":    len(relays),
-		"active_flows":    len(activeFlows),
-		"blocked_flows":   len(blockedFlows),
-		"total_tx_bytes":  totalTx,
-		"total_rx_bytes":  totalRx,
-		"path_dist":       pathDist,
-		"hk_relay_stats":  s.relayHub.Stats(),
-		"config_version":  s.store.ConfigVersion(),
+		"version":                 Version,
+		"public_url":              s.publicBaseURL,
+		"host_domain":             s.store.HostDomain(),
+		"require_device_approval": s.store.RequireDeviceApproval(),
+		"network_id":              netID,
+		"networks":                networks,
+		"total_nodes":             len(nodes),
+		"online_nodes":            onlineNodes,
+		"pending_nodes":           pendingNodes,
+		"acl_rules_count":         len(rules),
+		"relays_count":            len(relays),
+		"active_flows":            len(activeFlows),
+		"blocked_flows":           len(blockedFlows),
+		"total_tx_bytes":          totalTx,
+		"total_rx_bytes":          totalRx,
+		"path_dist":               pathDist,
+		"hk_relay_stats":          s.relayHub.Stats(),
+		"config_version":          s.store.ConfigVersion(),
 	})
 }
 
@@ -638,6 +735,7 @@ func (s *Server) handleCreateNetwork(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, s.currentUser(r), "network.create", "network", n.ID, n.Name+" ("+n.CIDR+")")
 	writeJSON(w, http.StatusCreated, n)
 }
 
@@ -659,6 +757,7 @@ func (s *Server) handleUpdateNetwork(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, s.currentUser(r), "network.update", "network", id, n.Name+" ("+n.CIDR+")")
 	go s.BroadcastNetwork(id)
 	writeJSON(w, http.StatusOK, n)
 }
@@ -669,6 +768,7 @@ func (s *Server) handleDeleteNetwork(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, s.currentUser(r), "network.delete", "network", id, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -682,9 +782,12 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
 	var req struct {
 		Username    string   `json:"username"`
 		DisplayName string   `json:"display_name"`
+		Email       string   `json:"email"`
+		Password    string   `json:"password"`
 		Role        string   `json:"role"`
 		Note        string   `json:"note"`
 		GroupIDs    []string `json:"group_ids"`
@@ -693,16 +796,27 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	u, err := s.store.CreateUser(req.Username, req.DisplayName, req.Role, req.Note, req.GroupIDs)
+	if store.IsAdminRole(req.Role) && !store.IsOwnerRole(actor.Role) {
+		writeError(w, http.StatusForbidden, "仅 Owner 可创建管理员或 Owner 账号")
+		return
+	}
+	u, err := s.store.CreateUserWithAuth(req.Username, req.DisplayName, req.Email, req.Role, req.Note, req.Password, req.GroupIDs)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, actor, "user.create", "user", u.ID, u.Username+" role="+u.Role)
 	writeJSON(w, http.StatusCreated, u)
 }
 
 func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
 	id := r.PathValue("id")
+	target, err := s.store.GetUser(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
 	var req struct {
 		DisplayName string   `json:"display_name"`
 		Role        string   `json:"role"`
@@ -714,19 +828,36 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.store.UpdateUser(id, req.DisplayName, req.Role, req.Note, req.Disabled, req.GroupIDs); err != nil {
+	if (store.IsAdminRole(target.Role) || store.IsAdminRole(req.Role)) && !store.IsOwnerRole(actor.Role) {
+		writeError(w, http.StatusForbidden, "仅 Owner 可修改管理员角色或权限")
+		return
+	}
+	if id == "usr-admin" && (!store.IsOwnerRole(req.Role) || req.Disabled) {
+		writeError(w, http.StatusBadRequest, "不能降级或禁用默认 Owner 账号")
+		return
+	}
+	if err := s.store.UpdateUser(id, req.DisplayName, store.NormalizeUserRole(req.Role), req.Note, req.Disabled, req.GroupIDs); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, actor, "user.update", "user", id, target.Username+" role="+req.Role)
 	go s.BroadcastNetwork("")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteUser(r.PathValue("id")); err != nil {
+	actor := s.currentUser(r)
+	id := r.PathValue("id")
+	target, _ := s.store.GetUser(id)
+	if target != nil && store.IsAdminRole(target.Role) && !store.IsOwnerRole(actor.Role) {
+		writeError(w, http.StatusForbidden, "仅 Owner 可删除管理员账号")
+		return
+	}
+	if err := s.store.DeleteUser(id); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, actor, "user.delete", "user", id, "")
 	go s.BroadcastNetwork("")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -823,6 +954,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, s.currentUser(r), "node.update", "node", id, node.Name)
 	if node.Disabled {
 		s.KickNode(node.ID, "disabled by admin")
 	}
@@ -838,6 +970,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, s.currentUser(r), "node.delete", "node", id, "")
 	if node != nil {
 		go s.BroadcastNetwork(node.NetworkID)
 	}
@@ -847,6 +980,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleKickNode(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.KickNode(id, "kicked by admin")
+	s.audit(r, s.currentUser(r), "node.kick", "node", id, "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -941,6 +1075,7 @@ func (s *Server) handleCreateACL(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, s.currentUser(r), "acl.create", "acl", rule.ID, rule.Name)
 	go s.BroadcastNetwork(rule.NetworkID)
 	writeJSON(w, http.StatusCreated, rule)
 }
@@ -957,15 +1092,18 @@ func (s *Server) handleUpdateACL(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, s.currentUser(r), "acl.update", "acl", rule.ID, rule.Name)
 	go s.BroadcastNetwork(rule.NetworkID)
 	writeJSON(w, http.StatusOK, rule)
 }
 
 func (s *Server) handleDeleteACL(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteACLRule(r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	if err := s.store.DeleteACLRule(id); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.audit(r, s.currentUser(r), "acl.delete", "acl", id, "")
 	go s.BroadcastNetwork("")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1001,31 +1139,67 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	retDays, _ := s.store.GetSetting("audit_retention_days")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"public_url":           s.publicBaseURL,
-		"relay_secret":         s.store.RelaySecret(),
-		"audit_retention_days": retDays,
-		"version":              Version,
+		"public_url":              s.publicBaseURL,
+		"relay_secret":            s.store.RelaySecret(),
+		"audit_retention_days":    retDays,
+		"host_domain":             s.store.HostDomain(),
+		"require_device_approval": s.store.RequireDeviceApproval(),
+		"oidc":                    s.store.GetOIDCConfig(false),
+		"version":                 Version,
 	})
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	actor := s.currentUser(r)
 	var req struct {
-		NewPassword        string `json:"new_password"`
-		AuditRetentionDays int    `json:"audit_retention_days"`
+		NewPassword           string            `json:"new_password"`
+		AuditRetentionDays    int               `json:"audit_retention_days"`
+		HostDomain            *string           `json:"host_domain"`
+		RequireDeviceApproval *bool             `json:"require_device_approval"`
+		OIDC                  *store.OIDCConfig `json:"oidc"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if req.NewPassword != "" {
-		if err := s.store.UpdateAdminPassword(req.NewPassword); err != nil {
+		if err := s.store.SetUserPassword(actor.ID, req.NewPassword); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		s.audit(r, actor, "settings.password", "user", actor.ID, "password changed")
 	}
 	if req.AuditRetentionDays > 0 {
 		_ = s.store.SetSetting("audit_retention_days", strconv.Itoa(req.AuditRetentionDays))
 	}
+	if req.HostDomain != nil {
+		dom := strings.TrimSpace(*req.HostDomain)
+		if dom == "" {
+			dom = "pg"
+		}
+		_ = s.store.SetSetting("host_domain", dom)
+		s.store.BumpConfigVersion()
+		go s.BroadcastNetwork("")
+	}
+	if req.RequireDeviceApproval != nil {
+		val := "false"
+		if *req.RequireDeviceApproval {
+			val = "true"
+		}
+		_ = s.store.SetSetting("require_device_approval", val)
+	}
+	if req.OIDC != nil {
+		if !store.IsOwnerRole(actor.Role) {
+			writeError(w, http.StatusForbidden, "仅 Owner 可修改 OIDC / GitHub 登录配置")
+			return
+		}
+		if err := s.store.SaveOIDCConfig(*req.OIDC); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.audit(r, actor, "settings.oidc", "settings", "oidc", "provider="+req.OIDC.Provider)
+	}
+	s.audit(r, actor, "settings.update", "settings", "global", "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

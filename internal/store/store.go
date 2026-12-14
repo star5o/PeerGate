@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/star5o/peergate/pkg/cidr"
+	"github.com/star5o/peergate/pkg/hosts"
 	"github.com/star5o/peergate/pkg/protocol"
 	"golang.org/x/crypto/bcrypt"
 	_ "modernc.org/sqlite"
@@ -34,15 +35,20 @@ type Network struct {
 }
 
 type User struct {
-	ID          string   `json:"id"`
-	Username    string   `json:"username"`
-	DisplayName string   `json:"display_name"`
-	Role        string   `json:"role"` // admin | member | visitor
-	Note        string   `json:"note"`
-	Disabled    bool     `json:"disabled"`
-	GroupIDs    []string `json:"group_ids"`
-	GroupNames  []string `json:"group_names"`
-	CreatedAt   int64    `json:"created_at"`
+	ID           string   `json:"id"`
+	Username     string   `json:"username"`
+	DisplayName  string   `json:"display_name"`
+	Email        string   `json:"email,omitempty"`
+	Role         string   `json:"role"` // owner | admin | member | visitor
+	Note         string   `json:"note"`
+	HasPassword  bool     `json:"has_password"`
+	OIDCProvider string   `json:"oidc_provider,omitempty"`
+	OIDCSub      string   `json:"oidc_sub,omitempty"`
+	Disabled     bool     `json:"disabled"`
+	GroupIDs     []string `json:"group_ids"`
+	GroupNames   []string `json:"group_names"`
+	LastLoginAt  int64    `json:"last_login_at"`
+	CreatedAt    int64    `json:"created_at"`
 }
 
 type Group struct {
@@ -54,32 +60,36 @@ type Group struct {
 }
 
 type Node struct {
-	ID              string                   `json:"id"`
-	NetworkID       string                   `json:"network_id"`
-	UserID          string                   `json:"user_id"`
-	Username        string                   `json:"username"`
-	DisplayName     string                   `json:"display_name"`
-	GroupNames      []string                 `json:"group_names"`
-	Name            string                   `json:"name"`
-	Role            string                   `json:"role"` // admin | server | member | visitor
-	OverlayIP       string                   `json:"overlay_ip"`
-	PubKey          string                   `json:"pub_key"`
-	NodeToken       string                   `json:"-"` // never exposed in list APIs
-	DirectEndpoints []string                 `json:"direct_endpoints"`
-	OS              string                   `json:"os"`
-	Arch            string                   `json:"arch"`
-	Version         string                   `json:"version"`
-	Mode            string                   `json:"mode"`
-	Online          bool                     `json:"online"`
-	PrimaryPath     string                   `json:"primary_path"`
-	AvgRTTMs        float64                  `json:"avg_rtt_ms"`
-	TxBytes         uint64                   `json:"tx_bytes"`
-	RxBytes         uint64                   `json:"rx_bytes"`
-	PeerStates      []protocol.PeerPathState `json:"peer_states"`
-	LastSeen        int64                    `json:"last_seen"`
-	ExpiresAt       int64                    `json:"expires_at"` // 0 = never
-	Disabled        bool                     `json:"disabled"`
-	CreatedAt       int64                    `json:"created_at"`
+	ID               string                   `json:"id"`
+	NetworkID        string                   `json:"network_id"`
+	UserID           string                   `json:"user_id"`
+	Username         string                   `json:"username"`
+	DisplayName      string                   `json:"display_name"`
+	GroupNames       []string                 `json:"group_names"`
+	Name             string                   `json:"name"`
+	Hostname         string                   `json:"hostname"`
+	Role             string                   `json:"role"` // owner | admin | server | member | visitor
+	OverlayIP        string                   `json:"overlay_ip"`
+	PubKey           string                   `json:"pub_key"`
+	NodeToken        string                   `json:"-"` // never exposed in list APIs
+	DirectEndpoints  []string                 `json:"direct_endpoints"`
+	AdvertisedRoutes []string                 `json:"advertised_routes"`
+	ApprovedRoutes   []string                 `json:"approved_routes"`
+	OS               string                   `json:"os"`
+	Arch             string                   `json:"arch"`
+	Version          string                   `json:"version"`
+	Mode             string                   `json:"mode"`
+	Online           bool                     `json:"online"`
+	Approved         bool                     `json:"approved"`
+	PrimaryPath      string                   `json:"primary_path"`
+	AvgRTTMs         float64                  `json:"avg_rtt_ms"`
+	TxBytes          uint64                   `json:"tx_bytes"`
+	RxBytes          uint64                   `json:"rx_bytes"`
+	PeerStates       []protocol.PeerPathState `json:"peer_states"`
+	LastSeen         int64                    `json:"last_seen"`
+	ExpiresAt        int64                    `json:"expires_at"` // 0 = never
+	Disabled         bool                     `json:"disabled"`
+	CreatedAt        int64                    `json:"created_at"`
 }
 
 type Invite struct {
@@ -95,9 +105,23 @@ type Invite struct {
 	MaxUses      int    `json:"max_uses"`
 	UsedCount    int    `json:"used_count"`
 	NodeTTLHours int    `json:"node_ttl_hours"` // 0 = never expires
+	AutoApprove  bool   `json:"auto_approve"`
 	ExpiresAt    int64  `json:"expires_at"`
 	Note         string `json:"note"`
 	CreatedAt    int64  `json:"created_at"`
+}
+
+type AuditLog struct {
+	ID          string `json:"id"`
+	ActorUserID string `json:"actor_user_id"`
+	ActorName   string `json:"actor_name"`
+	ActorRole   string `json:"actor_role"`
+	Action      string `json:"action"`
+	TargetType  string `json:"target_type"`
+	TargetID    string `json:"target_id"`
+	Detail      string `json:"detail"`
+	RemoteIP    string `json:"remote_ip"`
+	CreatedAt   int64  `json:"created_at"`
 }
 
 type ACLRule struct {
@@ -285,8 +309,63 @@ CREATE TABLE IF NOT EXISTS flow_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_flows_net_last ON flow_logs(network_id, last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_flows_net_active ON flow_logs(network_id, active);
+CREATE TABLE IF NOT EXISTS audit_logs (
+	id TEXT PRIMARY KEY,
+	actor_user_id TEXT NOT NULL DEFAULT '',
+	actor_name TEXT NOT NULL DEFAULT '',
+	actor_role TEXT NOT NULL DEFAULT '',
+	action TEXT NOT NULL,
+	target_type TEXT NOT NULL DEFAULT '',
+	target_id TEXT NOT NULL DEFAULT '',
+	detail TEXT NOT NULL DEFAULT '',
+	remote_ip TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
 `
-	_, err := s.db.Exec(schema)
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	// Idempotent schema upgrades for existing databases.
+	cols := []struct{ table, col, def string }{
+		{"users", "password_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "email", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "oidc_provider", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "oidc_sub", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "last_login_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"nodes", "approved", "INTEGER NOT NULL DEFAULT 1"},
+		{"nodes", "advertised_routes_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"nodes", "approved_routes_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"invites", "auto_approve", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, c := range cols {
+		if err := s.ensureColumn(c.table, c.col, c.def); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureColumn(table, col, def string) error {
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && name == col {
+			found = true
+		}
+	}
+	rows.Close()
+	if found {
+		return nil
+	}
+	_, err = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, col, def))
 	return err
 }
 
@@ -305,13 +384,19 @@ func (s *Store) seed(defaultCIDR, publicBaseURL string) error {
 	if _, err := s.GetSetting("audit_retention_days"); err != nil {
 		_ = s.SetSetting("audit_retention_days", "30")
 	}
+	if _, err := s.GetSetting("host_domain"); err != nil {
+		_ = s.SetSetting("host_domain", hosts.DefaultDomain)
+	}
+	if _, err := s.GetSetting("require_device_approval"); err != nil {
+		_ = s.SetSetting("require_device_approval", "false")
+	}
 
-	// Ensure default admin user exists.
+	// Ensure default owner user exists (and promote legacy usr-admin to owner if no owner exists).
 	var userCount int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&userCount)
 	if userCount == 0 {
 		_, err := s.db.Exec(`INSERT INTO users(id, username, display_name, role, note, disabled, created_at) VALUES(?,?,?,?,?,0,?)`,
-			"usr-admin", "admin", "管理员", "admin", "默认网络所有者", now)
+			"usr-admin", "admin", "管理员", "owner", "默认网络所有者", now)
 		if err != nil {
 			return err
 		}
@@ -322,6 +407,16 @@ func (s *Store) seed(defaultCIDR, publicBaseURL string) error {
 		_, _ = s.db.Exec(`INSERT INTO groups(id, name, description, created_at) VALUES(?,?,?,?)`,
 			"grp-visitors", "visitors", "协作者与受限访客组（按 ACL 规则访问）", now)
 		_, _ = s.db.Exec(`INSERT OR IGNORE INTO user_groups(user_id, group_id) VALUES('usr-admin','grp-admins')`)
+	} else {
+		var ownerCount int
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role='owner'`).Scan(&ownerCount)
+		if ownerCount == 0 {
+			_, _ = s.db.Exec(`UPDATE users SET role='owner' WHERE id='usr-admin'`)
+		}
+	}
+	// Sync legacy admin_password_hash into usr-admin if usr-admin has no password_hash yet.
+	if legacyHash, err := s.GetSetting("admin_password_hash"); err == nil && legacyHash != "" {
+		_, _ = s.db.Exec(`UPDATE users SET password_hash=? WHERE id='usr-admin' AND password_hash=''`, legacyHash)
 	}
 
 	// Ensure default network exists with validated private CIDR.
@@ -403,7 +498,8 @@ func (s *Store) RelaySecret() string {
 }
 
 func (s *Store) EnsureAdminPassword(plain string) (string, bool, error) {
-	if _, err := s.GetSetting("admin_password_hash"); err == nil {
+	if hash, err := s.GetSetting("admin_password_hash"); err == nil && hash != "" {
+		_, _ = s.db.Exec(`UPDATE users SET password_hash=? WHERE id='usr-admin' AND password_hash=''`, hash)
 		return "", false, nil
 	}
 	generated := false
@@ -418,26 +514,17 @@ func (s *Store) EnsureAdminPassword(plain string) (string, bool, error) {
 	if err := s.SetSetting("admin_password_hash", string(hash)); err != nil {
 		return "", false, err
 	}
+	_, _ = s.db.Exec(`UPDATE users SET password_hash=? WHERE id='usr-admin'`, string(hash))
 	return plain, generated, nil
 }
 
 func (s *Store) VerifyAdminPassword(plain string) bool {
-	hash, err := s.GetSetting("admin_password_hash")
-	if err != nil {
-		return false
-	}
-	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
+	u, err := s.AuthenticateUser("admin", plain)
+	return err == nil && u != nil && IsAdminRole(u.Role)
 }
 
 func (s *Store) UpdateAdminPassword(plain string) error {
-	if len(plain) < 6 {
-		return errors.New("password must be at least 6 characters")
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
-	if err != nil {
-		return err
-	}
-	return s.SetSetting("admin_password_hash", string(hash))
+	return s.SetUserPassword("usr-admin", plain)
 }
 
 // Networks (with custom private CIDR support!)
@@ -612,18 +699,20 @@ func (s *Store) DeleteNetwork(id string) error {
 // Users & Groups
 
 func (s *Store) ListUsers() ([]User, error) {
-	rows, err := s.db.Query(`SELECT id, username, display_name, role, note, disabled, created_at FROM users ORDER BY created_at ASC`)
+	rows, err := s.db.Query(`SELECT id, username, display_name, email, role, note, password_hash, oidc_provider, oidc_sub, disabled, last_login_at, created_at FROM users ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
 	var users []User
 	for rows.Next() {
 		var u User
+		var pwHash string
 		var dis int
-		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &u.Note, &dis, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Role, &u.Note, &pwHash, &u.OIDCProvider, &u.OIDCSub, &dis, &u.LastLoginAt, &u.CreatedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		u.HasPassword = pwHash != ""
 		u.Disabled = dis != 0
 		u.GroupIDs = []string{}
 		u.GroupNames = []string{}
@@ -653,6 +742,10 @@ func (s *Store) ListUsers() ([]User, error) {
 }
 
 func (s *Store) CreateUser(username, displayName, role, note string, groupIDs []string) (*User, error) {
+	return s.CreateUserWithAuth(username, displayName, "", role, note, "", groupIDs)
+}
+
+func (s *Store) CreateUserWithAuth(username, displayName, email, role, note, plainPassword string, groupIDs []string) (*User, error) {
 	username = strings.TrimSpace(username)
 	if username == "" {
 		return nil, errors.New("username required")
@@ -660,13 +753,22 @@ func (s *Store) CreateUser(username, displayName, role, note string, groupIDs []
 	if displayName == "" {
 		displayName = username
 	}
-	if role != "admin" && role != "member" && role != "visitor" {
-		role = "visitor"
+	role = NormalizeUserRole(role)
+	var pwHash string
+	if plainPassword != "" {
+		if len(plainPassword) < 6 {
+			return nil, errors.New("password must be at least 6 characters")
+		}
+		h, err := bcrypt.GenerateFromPassword([]byte(plainPassword), bcrypt.DefaultCost)
+		if err != nil {
+			return nil, err
+		}
+		pwHash = string(h)
 	}
 	id := "usr-" + shortID()
 	now := time.Now().Unix()
-	_, err := s.db.Exec(`INSERT INTO users(id, username, display_name, role, note, disabled, created_at) VALUES(?,?,?,?,?,0,?)`,
-		id, username, displayName, role, strings.TrimSpace(note), now)
+	_, err := s.db.Exec(`INSERT INTO users(id, username, display_name, email, role, note, password_hash, disabled, created_at) VALUES(?,?,?,?,?,?,?,0,?)`,
+		id, username, displayName, strings.TrimSpace(email), role, strings.TrimSpace(note), pwHash, now)
 	if err != nil {
 		return nil, err
 	}
@@ -676,13 +778,7 @@ func (s *Store) CreateUser(username, displayName, role, note string, groupIDs []
 		}
 	}
 	s.BumpConfigVersion()
-	users, _ := s.ListUsers()
-	for i := range users {
-		if users[i].ID == id {
-			return &users[i], nil
-		}
-	}
-	return nil, errors.New("user not found after insert")
+	return s.GetUser(id)
 }
 
 func (s *Store) UpdateUser(id, displayName, role, note string, disabled bool, groupIDs []string) error {
@@ -830,7 +926,7 @@ func (s *Store) DeleteRelay(id string) error {
 
 func (s *Store) ListInvites(networkID string) ([]Invite, error) {
 	q := `SELECT i.id, i.code, i.network_id, i.user_id, COALESCE(u.username,''), i.group_id, COALESCE(g.name,''),
-	             i.name_prefix, i.role, i.max_uses, i.used_count, i.node_ttl_hours, i.expires_at, i.note, i.created_at
+	             i.name_prefix, i.role, i.max_uses, i.used_count, i.node_ttl_hours, i.auto_approve, i.expires_at, i.note, i.created_at
 	      FROM invites i
 	      LEFT JOIN users u ON u.id = i.user_id
 	      LEFT JOIN groups g ON g.id = i.group_id`
@@ -848,10 +944,12 @@ func (s *Store) ListInvites(networkID string) ([]Invite, error) {
 	var out []Invite
 	for rows.Next() {
 		var inv Invite
+		var autoApp int
 		if err := rows.Scan(&inv.ID, &inv.Code, &inv.NetworkID, &inv.UserID, &inv.Username, &inv.GroupID, &inv.GroupName,
-			&inv.NamePrefix, &inv.Role, &inv.MaxUses, &inv.UsedCount, &inv.NodeTTLHours, &inv.ExpiresAt, &inv.Note, &inv.CreatedAt); err != nil {
+			&inv.NamePrefix, &inv.Role, &inv.MaxUses, &inv.UsedCount, &inv.NodeTTLHours, &autoApp, &inv.ExpiresAt, &inv.Note, &inv.CreatedAt); err != nil {
 			return nil, err
 		}
+		inv.AutoApprove = autoApp != 0
 		out = append(out, inv)
 	}
 	return out, nil
@@ -876,10 +974,14 @@ func (s *Store) CreateInvite(inv Invite) (*Invite, error) {
 	if inv.ExpiresAt == 0 {
 		inv.ExpiresAt = time.Now().Add(7 * 24 * time.Hour).Unix()
 	}
-	_, err := s.db.Exec(`INSERT INTO invites(id, code, network_id, user_id, group_id, name_prefix, role, max_uses, used_count, node_ttl_hours, expires_at, note, created_at)
-		VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?)`,
+	autoApp := 0
+	if inv.AutoApprove {
+		autoApp = 1
+	}
+	_, err := s.db.Exec(`INSERT INTO invites(id, code, network_id, user_id, group_id, name_prefix, role, max_uses, used_count, node_ttl_hours, auto_approve, expires_at, note, created_at)
+		VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?,?)`,
 		inv.ID, inv.Code, inv.NetworkID, inv.UserID, inv.GroupID, strings.TrimSpace(inv.NamePrefix),
-		inv.Role, inv.MaxUses, inv.NodeTTLHours, inv.ExpiresAt, strings.TrimSpace(inv.Note), inv.CreatedAt)
+		inv.Role, inv.MaxUses, inv.NodeTTLHours, autoApp, inv.ExpiresAt, strings.TrimSpace(inv.Note), inv.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -899,9 +1001,11 @@ func (s *Store) JoinWithInvite(code, nodeName, pubKey, osName, arch, version, pr
 	}
 	code = strings.TrimSpace(strings.ToUpper(code))
 	var inv Invite
-	err := s.db.QueryRow(`SELECT id, code, network_id, user_id, group_id, name_prefix, role, max_uses, used_count, node_ttl_hours, expires_at
+	var autoApp int
+	err := s.db.QueryRow(`SELECT id, code, network_id, user_id, group_id, name_prefix, role, max_uses, used_count, node_ttl_hours, auto_approve, expires_at
 		FROM invites WHERE UPPER(code)=?`, code).
-		Scan(&inv.ID, &inv.Code, &inv.NetworkID, &inv.UserID, &inv.GroupID, &inv.NamePrefix, &inv.Role, &inv.MaxUses, &inv.UsedCount, &inv.NodeTTLHours, &inv.ExpiresAt)
+		Scan(&inv.ID, &inv.Code, &inv.NetworkID, &inv.UserID, &inv.GroupID, &inv.NamePrefix, &inv.Role, &inv.MaxUses, &inv.UsedCount, &inv.NodeTTLHours, &autoApp, &inv.ExpiresAt)
+	inv.AutoApprove = autoApp != 0
 	if err != nil {
 		return nil, "", errors.New("invalid invite code")
 	}
@@ -952,7 +1056,14 @@ func (s *Store) JoinWithInvite(code, nodeName, pubKey, osName, arch, version, pr
 		expiresAt = time.Now().Add(time.Duration(inv.NodeTTLHours) * time.Hour).Unix()
 	}
 
-	node, token, err := s.CreateNode(inv.NetworkID, userID, finalName, inv.Role, pubKey, preferredIP, osName, arch, version, expiresAt)
+	approved := true
+	if s.RequireDeviceApproval() && !inv.AutoApprove && !IsAdminRole(inv.Role) {
+		if u, uErr := s.GetUser(userID); uErr != nil || !IsAdminRole(u.Role) {
+			approved = false
+		}
+	}
+
+	node, token, err := s.createNodeInternal(inv.NetworkID, userID, finalName, inv.Role, pubKey, preferredIP, osName, arch, version, expiresAt, approved)
 	if err != nil {
 		return nil, "", err
 	}
@@ -962,6 +1073,10 @@ func (s *Store) JoinWithInvite(code, nodeName, pubKey, osName, arch, version, pr
 
 // CreateNode creates a node directly (used by admin API or invite enrollment).
 func (s *Store) CreateNode(networkID, userID, name, role, pubKey, preferredIP, osName, arch, version string, expiresAt int64) (*Node, string, error) {
+	return s.createNodeInternal(networkID, userID, name, role, pubKey, preferredIP, osName, arch, version, expiresAt, true)
+}
+
+func (s *Store) createNodeInternal(networkID, userID, name, role, pubKey, preferredIP, osName, arch, version string, expiresAt int64, approved bool) (*Node, string, error) {
 	if _, err := protocol.DecodePubKey(pubKey); err != nil {
 		return nil, "", err
 	}
@@ -987,10 +1102,14 @@ func (s *Store) CreateNode(networkID, userID, name, role, pubKey, preferredIP, o
 	id := "node-" + shortID()
 	token := "pgn_" + randomHex(24)
 	now := time.Now().Unix()
+	appInt := 0
+	if approved {
+		appInt = 1
+	}
 
-	_, err = s.db.Exec(`INSERT INTO nodes(id, network_id, user_id, name, role, overlay_ip, pub_key, node_token, os, arch, version, expires_at, created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		id, networkID, userID, strings.TrimSpace(name), role, ip, strings.TrimSpace(pubKey), token, osName, arch, version, expiresAt, now)
+	_, err = s.db.Exec(`INSERT INTO nodes(id, network_id, user_id, name, role, overlay_ip, pub_key, node_token, os, arch, version, approved, expires_at, created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, networkID, userID, strings.TrimSpace(name), role, ip, strings.TrimSpace(pubKey), token, osName, arch, version, appInt, expiresAt, now)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1018,7 +1137,8 @@ func (s *Store) usedIPsInNetwork(networkID string) ([]string, error) {
 func (s *Store) ListNodes(networkID string) ([]Node, error) {
 	q := `SELECT n.id, n.network_id, n.user_id, COALESCE(u.username,''), COALESCE(u.display_name,''),
 	             n.name, n.role, n.overlay_ip, n.pub_key, n.node_token, n.direct_endpoints_json,
-	             n.os, n.arch, n.version, n.mode, n.online, n.primary_path, n.avg_rtt_ms,
+	             n.advertised_routes_json, n.approved_routes_json,
+	             n.os, n.arch, n.version, n.mode, n.online, n.approved, n.primary_path, n.avg_rtt_ms,
 	             n.tx_bytes, n.rx_bytes, n.peer_states_json, n.last_seen, n.expires_at, n.disabled, n.created_at
 	      FROM nodes n
 	      LEFT JOIN users u ON u.id = n.user_id`
@@ -1029,6 +1149,7 @@ func (s *Store) ListNodes(networkID string) ([]Node, error) {
 	}
 	q += ` ORDER BY n.created_at ASC`
 	userGroups := s.loadUserGroupNames()
+	dom := s.HostDomain()
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -1037,7 +1158,7 @@ func (s *Store) ListNodes(networkID string) ([]Node, error) {
 
 	var out []Node
 	for rows.Next() {
-		n, err := scanNode(rows, userGroups)
+		n, err := scanNode(rows, userGroups, dom)
 		if err != nil {
 			return nil, err
 		}
@@ -1110,15 +1231,21 @@ func (s *Store) DeleteNode(id string) error {
 func (s *Store) UpdateNodeHeartbeat(nodeID string, hb protocol.NodeHeartbeat) (endpointsChanged bool, err error) {
 	epJSON, _ := json.Marshal(hb.DirectEndpoints)
 	psJSON, _ := json.Marshal(hb.PeerStates)
+	validAdv, _ := cidr.ValidateSubnetRoutes(hb.AdvertisedRoutes)
+	if validAdv == nil {
+		validAdv = []string{}
+	}
+	advJSON, _ := json.Marshal(validAdv)
+
 	var oldEP string
 	_ = s.db.QueryRow(`SELECT direct_endpoints_json FROM nodes WHERE id=?`, nodeID).Scan(&oldEP)
 	endpointsChanged = oldEP != string(epJSON)
 
-	_, err = s.db.Exec(`UPDATE nodes SET direct_endpoints_json=?, os=CASE WHEN ?!='' THEN ? ELSE os END,
+	_, err = s.db.Exec(`UPDATE nodes SET direct_endpoints_json=?, advertised_routes_json=?, os=CASE WHEN ?!='' THEN ? ELSE os END,
 		arch=CASE WHEN ?!='' THEN ? ELSE arch END, version=CASE WHEN ?!='' THEN ? ELSE version END,
 		mode=CASE WHEN ?!='' THEN ? ELSE mode END, online=1, primary_path=?, avg_rtt_ms=?,
 		tx_bytes=?, rx_bytes=?, peer_states_json=?, last_seen=? WHERE id=?`,
-		string(epJSON), hb.OS, hb.OS, hb.Arch, hb.Arch, hb.Version, hb.Version, hb.Mode, hb.Mode,
+		string(epJSON), string(advJSON), hb.OS, hb.OS, hb.Arch, hb.Arch, hb.Version, hb.Version, hb.Mode, hb.Mode,
 		hb.PrimaryPath, hb.AvgRTTMs, hb.TxBytes, hb.RxBytes, string(psJSON), time.Now().Unix(), nodeID)
 	if endpointsChanged {
 		s.BumpConfigVersion()
@@ -1253,6 +1380,31 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 	if err != nil {
 		return nil, err
 	}
+	hostDomain := s.HostDomain()
+
+	// Unapproved devices stay isolated (empty peers/relays/rules) until an Owner/Admin approves them.
+	if !target.Approved {
+		return &protocol.NodeConfigBundle{
+			ConfigVersion:    s.ConfigVersion(),
+			GeneratedAt:      now.Unix(),
+			NetworkID:        netObj.ID,
+			NetworkName:      netObj.Name,
+			NetworkCIDR:      netObj.CIDR,
+			HostDomain:       hostDomain,
+			NodeID:           target.ID,
+			NodeName:         target.Name,
+			OverlayIP:        target.OverlayIP,
+			Role:             target.Role,
+			Approved:         false,
+			DefaultAction:    "deny",
+			AdvertisedRoutes: target.AdvertisedRoutes,
+			ApprovedRoutes:   []string{},
+			Peers:            []protocol.PeerInfo{},
+			InboundRules:     []protocol.CompiledRule{},
+			Relays:           []protocol.RelayInfo{},
+		}, nil
+	}
+
 	allNodes, err := s.ListNodes(target.NetworkID)
 	if err != nil {
 		return nil, err
@@ -1269,7 +1421,7 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 	userGroupIDs := s.loadUserGroupIDs()
 	activeNodes := make([]Node, 0, len(allNodes))
 	for _, n := range allNodes {
-		if n.Disabled || (n.ExpiresAt > 0 && now.Unix() > n.ExpiresAt) {
+		if n.Disabled || !n.Approved || (n.ExpiresAt > 0 && now.Unix() > n.ExpiresAt) {
 			continue
 		}
 		activeNodes = append(activeNodes, n)
@@ -1287,10 +1439,16 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 		activeRules = append(activeRules, r)
 	}
 
-	// 1. Compile concrete inbound rules for target.
+	// 1. Compile concrete inbound rules for target (overlay IP + any approved LAN subnets behind target).
 	var inbound []protocol.CompiledRule
 	for _, r := range activeRules {
-		if !matchSelector(r.DstType, r.DstID, *target, userGroupIDs) {
+		var dstCIDR string
+		if r.DstType == "cidr" {
+			if !nodeOwnsSubnet(target.ApprovedRoutes, r.DstID) {
+				continue
+			}
+			dstCIDR = strings.TrimSpace(r.DstID)
+		} else if !matchSelector(r.DstType, r.DstID, *target, userGroupIDs) {
 			continue
 		}
 		portRanges, err := protocol.ParsePortRanges(r.Ports)
@@ -1313,13 +1471,14 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 				SrcNodeID:  src.ID,
 				SrcName:    src.Name,
 				SrcIP:      src.OverlayIP,
+				DstCIDR:    dstCIDR,
 				Protocols:  protos,
 				PortRanges: portRanges,
 			})
 		}
 	}
 
-	// 2. Least-privilege peer visibility: include peer P only if target->P or P->target is allowed.
+	// 2. Least-privilege peer visibility: include peer P only if target<->P or target->P's approved subnet is allowed.
 	var visiblePeers []protocol.PeerInfo
 	for _, peer := range activeNodes {
 		if peer.ID == target.ID {
@@ -1327,22 +1486,30 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 		}
 		outPorts := allowedSummary(*target, peer, activeRules, netObj.DefaultAction, userGroupIDs)
 		inPorts := allowedSummary(peer, *target, activeRules, netObj.DefaultAction, userGroupIDs)
-		if outPorts == "" && inPorts == "" {
+		permittedSubnets, subnetPorts := allowedSubnetsForPeer(*target, peer, activeRules, netObj.DefaultAction, userGroupIDs)
+		inSubnets, _ := allowedSubnetsForPeer(peer, *target, activeRules, netObj.DefaultAction, userGroupIDs)
+		if outPorts == "" && inPorts == "" && len(permittedSubnets) == 0 && len(inSubnets) == 0 {
 			continue
+		}
+		summaryPorts := outPorts
+		if summaryPorts == "" && subnetPorts != "" {
+			summaryPorts = subnetPorts
 		}
 		visiblePeers = append(visiblePeers, protocol.PeerInfo{
 			NodeID:          peer.ID,
 			Name:            peer.Name,
+			Hostname:        hosts.Hostname(peer.Name, hostDomain),
 			UserID:          peer.UserID,
 			Username:        peer.Username,
 			Groups:          peer.GroupNames,
 			OverlayIP:       peer.OverlayIP,
 			PubKey:          peer.PubKey,
 			DirectEndpoints: peer.DirectEndpoints,
+			ApprovedRoutes:  permittedSubnets,
 			Online:          peer.Online,
 			OS:              peer.OS,
 			Role:            peer.Role,
-			AllowedPorts:    outPorts,
+			AllowedPorts:    summaryPorts,
 		})
 	}
 
@@ -1363,20 +1530,24 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 	ticket.Sign(s.RelaySecret())
 
 	return &protocol.NodeConfigBundle{
-		ConfigVersion: s.ConfigVersion(),
-		GeneratedAt:   now.Unix(),
-		NetworkID:     netObj.ID,
-		NetworkName:   netObj.Name,
-		NetworkCIDR:   netObj.CIDR,
-		NodeID:        target.ID,
-		NodeName:      target.Name,
-		OverlayIP:     target.OverlayIP,
-		Role:          target.Role,
-		DefaultAction: netObj.DefaultAction,
-		Peers:         visiblePeers,
-		InboundRules:  inbound,
-		Relays:        enabledRelays,
-		RelayTicket:   ticket,
+		ConfigVersion:    s.ConfigVersion(),
+		GeneratedAt:      now.Unix(),
+		NetworkID:        netObj.ID,
+		NetworkName:      netObj.Name,
+		NetworkCIDR:      netObj.CIDR,
+		HostDomain:       hostDomain,
+		NodeID:           target.ID,
+		NodeName:         target.Name,
+		OverlayIP:        target.OverlayIP,
+		Role:             target.Role,
+		Approved:         true,
+		DefaultAction:    netObj.DefaultAction,
+		AdvertisedRoutes: target.AdvertisedRoutes,
+		ApprovedRoutes:   target.ApprovedRoutes,
+		Peers:            visiblePeers,
+		InboundRules:     inbound,
+		Relays:           enabledRelays,
+		RelayTicket:      ticket,
 	}, nil
 }
 
@@ -1398,7 +1569,7 @@ func matchSelector(selType, selID string, node Node, userGroupIDs map[string][]s
 		if selID == "grp-servers" && node.Role == "server" {
 			return true
 		}
-		if selID == "grp-admins" && node.Role == "admin" {
+		if selID == "grp-admins" && (node.Role == "admin" || node.Role == "owner") {
 			return true
 		}
 		return false
@@ -1542,6 +1713,7 @@ func (s *Store) PruneOldFlows(retentionDays int) {
 	}
 	cutoff := time.Now().Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
 	_, _ = s.db.Exec(`DELETE FROM flow_logs WHERE active=0 AND last_seen < ?`, cutoff)
+	_, _ = s.db.Exec(`DELETE FROM audit_logs WHERE created_at < ?`, cutoff)
 	// Also mark stale active flows (>5 min without heartbeat) inactive.
 	stale := time.Now().Add(-5 * time.Minute).Unix()
 	_, _ = s.db.Exec(`UPDATE flow_logs SET active=0 WHERE active=1 AND last_seen < ?`, stale)
@@ -1581,24 +1753,35 @@ func (s *Store) loadUserGroupNames() map[string][]string {
 	return m
 }
 
-func scanNode(rows *sql.Rows, userGroups map[string][]string) (Node, error) {
+func scanNode(rows *sql.Rows, userGroups map[string][]string, hostDomain string) (Node, error) {
 	var n Node
-	var epJSON, psJSON string
-	var online, disabled int
+	var epJSON, advJSON, appJSON, psJSON string
+	var online, approved, disabled int
 	err := rows.Scan(
 		&n.ID, &n.NetworkID, &n.UserID, &n.Username, &n.DisplayName,
 		&n.Name, &n.Role, &n.OverlayIP, &n.PubKey, &n.NodeToken, &epJSON,
-		&n.OS, &n.Arch, &n.Version, &n.Mode, &online, &n.PrimaryPath, &n.AvgRTTMs,
+		&advJSON, &appJSON,
+		&n.OS, &n.Arch, &n.Version, &n.Mode, &online, &approved, &n.PrimaryPath, &n.AvgRTTMs,
 		&n.TxBytes, &n.RxBytes, &psJSON, &n.LastSeen, &n.ExpiresAt, &disabled, &n.CreatedAt,
 	)
 	if err != nil {
 		return n, err
 	}
+	n.Hostname = hosts.Hostname(n.Name, hostDomain)
 	n.Online = online != 0
+	n.Approved = approved != 0
 	n.Disabled = disabled != 0
 	_ = json.Unmarshal([]byte(epJSON), &n.DirectEndpoints)
 	if n.DirectEndpoints == nil {
 		n.DirectEndpoints = []string{}
+	}
+	_ = json.Unmarshal([]byte(advJSON), &n.AdvertisedRoutes)
+	if n.AdvertisedRoutes == nil {
+		n.AdvertisedRoutes = []string{}
+	}
+	_ = json.Unmarshal([]byte(appJSON), &n.ApprovedRoutes)
+	if n.ApprovedRoutes == nil {
+		n.ApprovedRoutes = []string{}
 	}
 	_ = json.Unmarshal([]byte(psJSON), &n.PeerStates)
 	if n.PeerStates == nil {

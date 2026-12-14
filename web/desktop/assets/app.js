@@ -74,13 +74,15 @@
   function renderPeerRow(p) {
     const dotCls = p.online ? 'ok' : '';
     const rtt = p.rtt_ms > 0 ? p.rtt_ms.toFixed(1) + ' ms' : '—';
-    const ports = p.allowed_ports ? ('端口: ' + p.allowed_ports) : '仅入站';
+    const subs = p.approved_routes && p.approved_routes.length ? (' · 子网: ' + p.approved_routes.join(',')) : '';
+    const ports = (p.allowed_ports ? ('端口: ' + p.allowed_ports) : '仅入站') + subs;
+    const hostBadge = p.hostname ? `<span class="pill" style="cursor:pointer;margin-left:4px" data-copy="${esc(p.hostname)}" title="点击复制主机名">${esc(p.hostname)}</span>` : '';
     return `<div class="peer-row">
-      <div class="peer-name"><span class="dot ${dotCls}"></span><span>${esc(p.name)}</span><span class="card-sub">${esc(p.os || p.role)}</span></div>
+      <div class="peer-name"><span class="dot ${dotCls}"></span><span>${esc(p.name)}</span>${hostBadge}<span class="card-sub">${esc(p.os || p.role)}</span></div>
       <div class="mono" style="cursor:pointer" data-copy="${esc(p.overlay_ip)}" title="点击复制 IP">${esc(p.overlay_ip)}</div>
       <div>${pathBadge(p.path_type)} <span class="card-sub" style="margin-left:4px">${rtt}</span></div>
       <div class="card-sub">${esc(ports)}</div>
-      <button class="btn" data-copy="${esc(p.overlay_ip)}">复制 IP</button>
+      <button class="btn" data-copy="${esc(p.hostname || p.overlay_ip)}">复制</button>
     </div>`;
   }
 
@@ -110,9 +112,18 @@
     $('netLabel').textContent = st.joined ? `${st.network_name || 'PeerGate'} · ${st.node_name || ''}` : '未加入网络，请在左侧「入网绑定」输入邀请码';
     $('heroIP').textContent = st.overlay_ip || '—';
     $('cidrPill').textContent = 'CIDR: ' + (st.network_cidr || '—');
-    $('pathPill').innerHTML = st.running ? pathBadge(st.primary_path) : '已停止';
+    $('hostPill').textContent = st.hostname || ('*.' + (st.host_domain || 'pg'));
+    $('hostPill').dataset.copy = st.hostname || '';
+    $('pathPill').innerHTML = st.running ? (!st.approved ? '<span class="pill amber">待审批</span>' : pathBadge(st.primary_path)) : '已停止';
     $('ctrlStatus').textContent = st.control_online ? '控制面在线 · ' + st.server_url : (st.last_error || ('控制面离线 · ' + (st.server_url || '')));
     $('nodeNameLabel').textContent = st.role ? ('角色: ' + st.role) : '';
+    if ($('hostsToggle')) $('hostsToggle').checked = Boolean(st.manage_hosts);
+    if ($('routesInput') && document.activeElement !== $('routesInput')) {
+      $('routesInput').value = (st.advertised_routes || []).join(', ');
+    }
+    if ($('approvedRoutesLabel')) {
+      $('approvedRoutesLabel').textContent = '已审批子网：' + ((st.approved_routes && st.approved_routes.length) ? st.approved_routes.join(', ') : '无');
+    }
 
     const peers = st.peers || [];
     const flows = st.active_flows || [];
@@ -183,6 +194,24 @@
         showToast('已切换模式：' + btn.textContent);
       } catch (err) { showToast(err.message); }
     });
+  });
+
+  $('hostsToggle')?.addEventListener('change', async (e) => {
+    try {
+      const st = await api('/api/hosts', 'POST', { enabled: e.target.checked });
+      render(st);
+      showToast(e.target.checked ? '已启用自动 hosts 主机名同步' : '已关闭并清理 PeerGate hosts 区块');
+    } catch (err) { showToast(err.message); }
+  });
+
+  $('routesForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const raw = $('routesInput').value.split(',').map((s) => s.trim()).filter(Boolean);
+      const st = await api('/api/routes', 'POST', { routes: raw });
+      render(st);
+      showToast(raw.length ? '已上报广播子网（请到控制面批准生效）' : '已清空广播子网');
+    } catch (err) { showToast('子网保存失败: ' + err.message); }
   });
 
   $('joinForm').addEventListener('submit', async (e) => {

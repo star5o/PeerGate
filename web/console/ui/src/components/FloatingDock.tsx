@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  FileClock,
   Globe,
   Laptop,
   LogOut,
@@ -13,7 +14,7 @@ import {
   Users,
 } from 'lucide-react';
 
-export type TabKey = 'overview' | 'nodes' | 'acl' | 'users' | 'flows' | 'relays' | 'networks' | 'settings';
+export type TabKey = 'overview' | 'nodes' | 'acl' | 'users' | 'flows' | 'audit' | 'relays' | 'networks' | 'settings';
 
 interface Props {
   active: TabKey;
@@ -23,6 +24,7 @@ interface Props {
   onLogout: () => void;
   activeFlowsCount: number;
   blockedFlowsCount: number;
+  pendingNodesCount?: number;
 }
 
 const ITEMS: { key: TabKey; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -31,12 +33,12 @@ const ITEMS: { key: TabKey; label: string; icon: React.ComponentType<{ className
   { key: 'acl', label: '权限 ACL', icon: ShieldCheck },
   { key: 'users', label: '成员与邀请', icon: Users },
   { key: 'flows', label: '连接审计', icon: Radar },
+  { key: 'audit', label: '操作审计', icon: FileClock },
   { key: 'relays', label: '中继', icon: Globe },
   { key: 'networks', label: '网络 CIDR', icon: NetworkIcon },
   { key: 'settings', label: '设置', icon: Settings },
 ];
 
-/* LDC / WorkBuddy-Manager style centered floating bottom dock */
 export function FloatingDock({
   active,
   onSelect,
@@ -45,6 +47,7 @@ export function FloatingDock({
   onLogout,
   activeFlowsCount,
   blockedFlowsCount,
+  pendingNodesCount = 0,
 }: Props) {
   return (
     <div className="fixed bottom-4 left-1/2 z-40 -translate-x-1/2 px-3 max-w-[96vw]">
@@ -68,6 +71,11 @@ export function FloatingDock({
             >
               <Icon className="h-4 w-4 shrink-0" />
               <span className="hidden md:inline whitespace-nowrap">{item.label}</span>
+              {item.key === 'nodes' && pendingNodesCount > 0 && (
+                <span className="ml-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] leading-none font-mono text-amber-600 dark:text-amber-400">
+                  {pendingNodesCount}
+                </span>
+              )}
               {item.key === 'flows' && (activeFlowsCount > 0 || blockedFlowsCount > 0) && (
                 <span
                   className={`ml-0.5 rounded-full px-1.5 py-0.5 text-[10px] leading-none font-mono ${

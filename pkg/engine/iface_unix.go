@@ -5,6 +5,7 @@ package engine
 import (
 	"fmt"
 	"net/netip"
+	"os"
 	"os/exec"
 	"runtime"
 
@@ -62,4 +63,64 @@ func configureInterface(ifaceName, overlayIP, cidrStr string, mtu int) error {
 func prefixToMaskString(bits int) string {
 	var m uint32 = 0xffffffff << (32 - bits)
 	return fmt.Sprintf("%d.%d.%d.%d", byte(m>>24), byte(m>>16), byte(m>>8), byte(m))
+}
+
+// syncSubnetRoutes installs ONLY explicitly approved LAN subnet routes onto the PeerGate TUN
+// and removes any revoked routes. Never touches 0.0.0.0/0 or system DNS.
+func syncSubnetRoutes(ifaceName, _ string, oldRoutes, newRoutes []string) error {
+	if ifaceName == "" {
+		return nil
+	}
+	oldSet := make(map[string]struct{}, len(oldRoutes))
+	for _, r := range oldRoutes {
+		oldSet[r] = struct{}{}
+	}
+	newSet := make(map[string]struct{}, len(newRoutes))
+	for _, r := range newRoutes {
+		newSet[r] = struct{}{}
+	}
+
+	for r := range oldSet {
+		if _, keep := newSet[r]; keep {
+			continue
+		}
+		switch runtime.GOOS {
+		case "darwin":
+			_ = exec.Command("route", "-n", "delete", "-net", r).Run()
+		case "linux":
+			_ = exec.Command("ip", "route", "del", r, "dev", ifaceName).Run()
+		}
+	}
+
+	for _, r := range newRoutes {
+		if _, exists := oldSet[r]; exists {
+			continue
+		}
+		switch runtime.GOOS {
+		case "darwin":
+			_ = exec.Command("route", "-n", "delete", "-net", r).Run()
+			if out, err := exec.Command("route", "-n", "add", "-net", r, "-interface", ifaceName).CombinedOutput(); err != nil {
+				return fmt.Errorf("route add subnet %s: %v (%s)", r, err, string(out))
+			}
+		case "linux":
+			if out, err := exec.Command("ip", "route", "replace", r, "dev", ifaceName).CombinedOutput(); err != nil {
+				return fmt.Errorf("ip route replace subnet %s: %v (%s)", r, err, string(out))
+			}
+		}
+	}
+	return nil
+}
+
+func enableIPForwarding() error {
+	switch runtime.GOOS {
+	case "linux":
+		return os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644)
+	case "darwin":
+		out, err := exec.Command("sysctl", "-w", "net.inet.ip.forwarding=1").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("sysctl ip.forwarding: %v (%s)", err, string(out))
+		}
+		return nil
+	}
+	return nil
 }

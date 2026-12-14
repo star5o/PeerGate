@@ -21,6 +21,7 @@ import (
 	"github.com/star5o/peergate/pkg/engine"
 	"github.com/star5o/peergate/pkg/localapi"
 	"github.com/star5o/peergate/pkg/protocol"
+	"github.com/star5o/peergate/pkg/service"
 )
 
 const defaultLocalAPI = "http://127.0.0.1:31090"
@@ -52,6 +53,10 @@ func main() {
 		cmdMode(args)
 	case "probe":
 		cmdProbe(args)
+	case "routes":
+		cmdRoutes(args)
+	case "service":
+		cmdService(args)
 	case "ui":
 		cmdUI(args)
 	case "version", "-v", "--version":
@@ -70,11 +75,13 @@ func printUsage() {
 
 Usage:
   peergate join --server https://pg.example.com --code PG-XXXX-XXXX [--name device] [--ip 10.8.0.15]
-  peergate daemon [--listen 127.0.0.1:31090] [--port 31820] [--iface pg0] [--open]
+  peergate daemon [--listen 127.0.0.1:31090] [--port 31820] [--iface pg0] [--advertise-routes 192.168.1.0/24] [--hosts=true] [--open]
+  peergate service <install|uninstall|start|stop|status>  Install/manage OS background service (launchd/systemd/Windows SCM)
+  peergate routes [list | set <cidr1,cidr2> | clear]      Advertise LAN subnets as a Subnet Router
   peergate up                      Start tunnel on running daemon (or run foreground if no daemon)
   peergate down                    Stop tunnel on running daemon
-  peergate status [--json]         Show local node IP, CIDR, active path, and peer summary
-  peergate peers                   List permitted peers, overlay IPs, ports, path & RTT
+  peergate status [--json]         Show local node IP, hostname, CIDR, routes, path, and peer summary
+  peergate peers                   List permitted peers, overlay IPs, *.pg hostnames, subnets, ports & RTT
   peergate flows                   Show live & blocked L3/L4 connections on this node
   peergate mode <auto|direct|relay|fallback> Switch path mode immediately
   peergate probe                   Trigger immediate direct LAN probe
@@ -131,7 +138,7 @@ func cmdJoin(args []string) {
 	fmt.Printf("  Overlay IP: %s\n", bundle.OverlayIP)
 	fmt.Printf("  Peers:      %d permitted\n", len(bundle.Peers))
 	fmt.Printf("  State file: %s\n", *statePath)
-	fmt.Println("\nNext: run `sudo peergate daemon` (or open PeerGate Desktop) to bring up the tunnel.")
+	fmt.Println("\nNext: run `sudo peergate service install` (auto-start background service) or `sudo peergate daemon`.")
 }
 
 func cmdDaemon(args []string) {
@@ -140,49 +147,72 @@ func cmdDaemon(args []string) {
 	statePath := fs.String("state", engine.DefaultStatePath(), "State file path")
 	iface := fs.String("iface", "pg0", "TUN interface name (Linux/Windows; macOS uses utun)")
 	port := fs.Uint("port", protocol.DefaultDirectUDPPort, "Direct LAN UDP listen port")
+	advRoutes := fs.String("advertise-routes", envOr("PEERGATE_ADVERTISE_ROUTES", ""), "Comma-separated private LAN CIDRs to advertise as Subnet Router (e.g. 192.168.1.0/24)")
+	manageHosts := fs.Bool("hosts", true, "Automatically sync zero-DNS-conflict # PeerGate block in OS hosts file")
 	autoStart := fs.Bool("up", true, "Automatically bring up tunnel if already joined")
 	openUI := fs.Bool("open", false, "Open local UI in browser")
 	_ = fs.Parse(args)
 
-	eng := engine.New(engine.Options{
-		StatePath:     *statePath,
-		InterfaceName: *iface,
-		DirectPort:    uint16(*port),
-	})
+	mh := *manageHosts
+	var routeList []string
+	for _, r := range strings.Split(*advRoutes, ",") {
+		if t := strings.TrimSpace(r); t != "" {
+			routeList = append(routeList, t)
+		}
+	}
+
+	runDaemon := func(ctx context.Context) error {
+		eng := engine.New(engine.Options{
+			StatePath:       *statePath,
+			InterfaceName:   *iface,
+			DirectPort:      uint16(*port),
+			ManageHosts:     &mh,
+			AdvertiseRoutes: routeList,
+		})
+
+		if *autoStart && eng.Status().Joined {
+			if err := eng.Start(ctx); err != nil {
+				log.Printf("auto-start tunnel warning (may need root/admin): %v", err)
+			}
+		}
+
+		api := localapi.New(eng)
+		httpSrv := &http.Server{
+			Addr:              *listen,
+			Handler:           api.Handler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+
+		go func() {
+			log.Printf("PeerGate daemon v%s & local UI listening on http://%s", engine.Version, *listen)
+			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("local API error: %v", err)
+			}
+		}()
+
+		if *openUI {
+			openBrowser("http://" + *listen)
+		}
+
+		<-ctx.Done()
+		log.Printf("shutting down peergate daemon...")
+		eng.Stop()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shutCancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return nil
+	}
+
+	if handled, err := service.RunIfService(runDaemon); handled {
+		if err != nil {
+			log.Fatalf("windows service error: %v", err)
+		}
+		return
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-
-	if *autoStart && eng.Status().Joined {
-		if err := eng.Start(ctx); err != nil {
-			log.Printf("auto-start tunnel warning (may need root/admin): %v", err)
-		}
-	}
-
-	api := localapi.New(eng)
-	httpSrv := &http.Server{
-		Addr:              *listen,
-		Handler:           api.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	go func() {
-		log.Printf("PeerGate daemon & local UI listening on http://%s", *listen)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("local API error: %v", err)
-		}
-	}()
-
-	if *openUI {
-		openBrowser("http://" + *listen)
-	}
-
-	<-ctx.Done()
-	log.Printf("shutting down peergate daemon...")
-	eng.Stop()
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer shutCancel()
-	_ = httpSrv.Shutdown(shutCtx)
+	_ = runDaemon(ctx)
 }
 
 func cmdUp(args []string) {
@@ -242,12 +272,16 @@ func cmdStatus(args []string) {
 		fmt.Println("Not joined yet. Run: peergate join --server https://pg.example.com --code <CODE>")
 		return
 	}
-	fmt.Printf("Node:    %s (%s)  Role: %s\n", snap.NodeName, snap.OverlayIP, snap.Role)
+	fmt.Printf("Node:    %s (%s / %s)  Role: %s  Approved: %v\n", snap.NodeName, snap.OverlayIP, snap.Hostname, snap.Role, snap.Approved)
 	fmt.Printf("Network: %s (%s)  Mode: %s  Path: %s", snap.NetworkName, snap.NetworkCIDR, snap.Mode, snap.PrimaryPath)
 	if snap.AvgRTTMs > 0 {
 		fmt.Printf(" (%.1f ms)", snap.AvgRTTMs)
 	}
 	fmt.Println()
+	if len(snap.AdvertisedRoutes) > 0 || len(snap.ApprovedRoutes) > 0 {
+		fmt.Printf("Subnets: advertised=%v  approved=%v\n", snap.AdvertisedRoutes, snap.ApprovedRoutes)
+	}
+	fmt.Printf("Hosts:   managed=%v (*.%s)\n", snap.ManageHosts, snap.HostDomain)
 	if snap.LastError != "" {
 		fmt.Printf("Warning: %s\n", snap.LastError)
 	}
@@ -327,6 +361,120 @@ func cmdProbe(args []string) {
 	fmt.Println("Direct probe triggered.")
 }
 
+func cmdRoutes(args []string) {
+	fs := flag.NewFlagSet("routes", flag.ExitOnError)
+	apiAddr := fs.String("api", envOr("PEERGATE_LOCAL_API", defaultLocalAPI), "Local daemon API URL")
+	statePath := fs.String("state", engine.DefaultStatePath(), "State file")
+	_ = fs.Parse(args)
+
+	action := "list"
+	if fs.NArg() > 0 {
+		action = strings.ToLower(fs.Arg(0))
+	}
+	switch action {
+	case "list":
+		snap := fetchStatus(*apiAddr, *statePath)
+		fmt.Printf("Advertised routes: %v\n", snap.AdvertisedRoutes)
+		fmt.Printf("Approved routes:   %v\n", snap.ApprovedRoutes)
+	case "set", "clear":
+		var routes []string
+		if action == "set" {
+			if fs.NArg() < 2 {
+				log.Fatal("usage: peergate routes set <cidr1,cidr2> (e.g. 192.168.1.0/24)")
+			}
+			for _, part := range strings.Split(fs.Arg(1), ",") {
+				if t := strings.TrimSpace(part); t != "" {
+					routes = append(routes, t)
+				}
+			}
+		}
+		if daemonAlive(*apiAddr) {
+			body, _ := json.Marshal(map[string]any{"routes": routes})
+			if _, err := postLocal(*apiAddr+"/api/routes", body); err != nil {
+				log.Fatalf("update routes failed: %v", err)
+			}
+			fmt.Printf("Advertised routes updated on running daemon: %v (awaiting admin approval in Console)\n", routes)
+			return
+		}
+		eng := engine.New(engine.Options{StatePath: *statePath})
+		if err := eng.SetAdvertisedRoutes(routes); err != nil {
+			log.Fatalf("update routes failed: %v", err)
+		}
+		fmt.Printf("Advertised routes saved: %v\n", routes)
+	default:
+		log.Fatalf("unknown routes subcommand %q (expected list|set|clear)", action)
+	}
+}
+
+func cmdService(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: peergate service <install|uninstall|start|stop|status> [flags]")
+		os.Exit(1)
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("service "+sub, flag.ExitOnError)
+	statePath := fs.String("state", service.DefaultServiceStatePath(), "System service state file path")
+	listen := fs.String("listen", "127.0.0.1:31090", "Local control API & Web UI listen address")
+	iface := fs.String("iface", "pg0", "TUN interface name")
+	port := fs.Uint("port", protocol.DefaultDirectUDPPort, "Direct LAN UDP port")
+	advRoutes := fs.String("advertise-routes", "", "Comma-separated private LAN CIDRs to advertise")
+	manageHosts := fs.Bool("hosts", true, "Manage # PeerGate block in OS hosts file")
+	_ = fs.Parse(args[1:])
+
+	switch sub {
+	case "install":
+		// If the invoking user (e.g. under sudo) already ran `peergate join`, migrate their state.json cleanly.
+		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && runtime.GOOS != "windows" {
+			var src string
+			if runtime.GOOS == "darwin" {
+				src = "/Users/" + sudoUser + "/Library/Application Support/peergate/state.json"
+			} else {
+				src = "/home/" + sudoUser + "/.config/peergate/state.json"
+			}
+			if service.MigrateUserStateIfNeeded(*statePath, src) {
+				fmt.Printf("Migrated existing enrollment state from %s -> %s\n", src, *statePath)
+			}
+		} else if service.MigrateUserStateIfNeeded(*statePath, engine.DefaultStatePath()) {
+			fmt.Printf("Migrated existing enrollment state to %s\n", *statePath)
+		}
+		cfg := service.Config{
+			StatePath:       *statePath,
+			ListenAddr:      *listen,
+			InterfaceName:   *iface,
+			DirectPort:      uint16(*port),
+			AdvertiseRoutes: *advRoutes,
+			ManageHosts:     *manageHosts,
+		}
+		if err := service.Install(cfg); err != nil {
+			log.Fatalf("service install failed: %v", err)
+		}
+		st := service.GetStatus()
+		fmt.Printf("PeerGate system service installed and started (%s: %s)\n", st.Manager, st.UnitPath)
+		fmt.Println("Desktop GUI and `peergate` CLI will now attach automatically without sudo.")
+	case "uninstall":
+		if err := service.Uninstall(); err != nil {
+			log.Fatalf("service uninstall failed: %v", err)
+		}
+		fmt.Println("PeerGate system service uninstalled.")
+	case "start":
+		if err := service.Start(); err != nil {
+			log.Fatalf("service start failed: %v", err)
+		}
+		fmt.Println("PeerGate system service started.")
+	case "stop":
+		if err := service.Stop(); err != nil {
+			log.Fatalf("service stop failed: %v", err)
+		}
+		fmt.Println("PeerGate system service stopped.")
+	case "status":
+		st := service.GetStatus()
+		fmt.Printf("Service Manager: %s\nUnit:            %s\nInstalled:       %v\nRunning:         %v\nDetail:          %s\n",
+			st.Manager, st.UnitPath, st.Installed, st.Running, st.Detail)
+	default:
+		log.Fatalf("unknown service subcommand %q (expected install|uninstall|start|stop|status)", sub)
+	}
+}
+
 func cmdUI(args []string) {
 	fs := flag.NewFlagSet("ui", flag.ExitOnError)
 	apiAddr := fs.String("api", envOr("PEERGATE_LOCAL_API", defaultLocalAPI), "Local daemon API URL")
@@ -340,7 +488,7 @@ func cmdUI(args []string) {
 
 func printPeersTable(peers []engine.PeerStatusView) {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tOVERLAY IP\tSTATUS\tPATH\tRTT\tALLOWED PORTS\tROLE")
+	fmt.Fprintln(tw, "NAME\tHOSTNAME\tOVERLAY IP\tSTATUS\tPATH\tRTT\tSUBNETS\tALLOWED PORTS")
 	for _, p := range peers {
 		st := "offline"
 		if p.Online {
@@ -354,8 +502,16 @@ func printPeersTable(peers []engine.PeerStatusView) {
 		if ports == "" {
 			ports = "inbound-only"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			p.Name, p.OverlayIP, st, p.PathType, rtt, ports, p.Role)
+		subs := "-"
+		if len(p.ApprovedRoutes) > 0 {
+			subs = strings.Join(p.ApprovedRoutes, ",")
+		}
+		hn := p.Hostname
+		if hn == "" {
+			hn = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			p.Name, hn, p.OverlayIP, st, p.PathType, rtt, subs, ports)
 	}
 	_ = tw.Flush()
 }

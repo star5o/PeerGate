@@ -125,6 +125,51 @@ func Validate(raw string) (Info, error) {
 	}, nil
 }
 
+// ValidateSubnetRoute validates an advertised/approved LAN subnet route (/8 to /32 inside private ranges).
+// Strictly rejects 0.0.0.0/0 and public internet CIDRs so Clash / proxy TUN routing is never disturbed.
+func ValidateSubnetRoute(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("subnet route cannot be empty")
+	}
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		return "", fmt.Errorf("invalid subnet route %q: %w", raw, err)
+	}
+	if !p.Addr().Is4() {
+		return "", errors.New("only IPv4 private subnet routes are supported")
+	}
+	p = p.Masked()
+	if p.Bits() < 8 || p.Bits() > 32 {
+		return "", fmt.Errorf("subnet route prefix /%d out of allowed range (/8 to /32)", p.Bits())
+	}
+	if classifyPrivatePrefix(p) == "" {
+		return "", fmt.Errorf("subnet route %s must be inside RFC 1918 / RFC 6598 private ranges (0.0.0.0/0 and public routes are forbidden)", p.String())
+	}
+	return p.String(), nil
+}
+
+// ValidateSubnetRoutes normalizes, validates, and deduplicates a list of private subnet routes.
+func ValidateSubnetRoutes(routes []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(routes))
+	out := make([]string, 0, len(routes))
+	for _, r := range routes {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		norm, err := ValidateSubnetRoute(r)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
 // Contains reports whether ipStr is a valid usable host address inside cidrStr.
 func Contains(cidrStr, ipStr string) bool {
 	p, err := netip.ParsePrefix(strings.TrimSpace(cidrStr))

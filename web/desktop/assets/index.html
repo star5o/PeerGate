@@ -15,7 +15,7 @@
           <path d="M9 12h6M12 9v6"/>
         </svg>
         <span>PeerGate</span>
-        <span class="brand-sub">v0.1</span>
+        <span class="brand-sub">v0.2</span>
       </div>
 
       <nav class="nav" id="nav">
@@ -81,6 +81,7 @@
               <div class="hero-meta">
                 <span class="pill" id="pathPill">离线</span>
                 <span class="pill" id="cidrPill">CIDR: —</span>
+                <span class="pill" id="hostPill" style="cursor:pointer" title="点击复制本机主机名">—</span>
                 <span id="ctrlStatus" class="card-sub">控制面: —</span>
               </div>
             </div>
@@ -154,6 +155,25 @@
           <div class="card">
             <div class="card-title" style="margin-bottom:6px">本机上报直连地址</div>
             <div class="card-sub" id="localEps">—</div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Subnet Router 子网转发 &amp; 零冲突主机名</div>
+                <div class="card-sub">可选广播本机背后内网段（需管理员审批后生效），以及自动维护 <code>/etc/hosts</code>（不碰系统 DNS）</div>
+              </div>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+                <input type="checkbox" id="hostsToggle" checked />
+                自动写入 <code>*.pg</code> hosts
+              </label>
+            </div>
+            <form class="form-grid" id="routesForm">
+              <div class="field"><label>广播私网 CIDR（逗号分隔，如 192.168.1.0/24）</label><input id="routesInput" placeholder="留空表示不作为子网路由器" /></div>
+              <div style="display:flex;align-items:center;gap:10px">
+                <button class="btn primary" type="submit">保存广播子网</button>
+                <span class="card-sub" id="approvedRoutesLabel">已审批子网：无</span>
+              </div>
+            </form>
           </div>
         </section>
 

@@ -18,6 +18,7 @@ import {
 import {
   ACLRule,
   api,
+  AuditLogItem,
   CIDRInfo,
   CIDRPreset,
   FlowEvent,
@@ -27,11 +28,13 @@ import {
   InviteItem,
   Network,
   NodeItem,
+  OIDCSettings,
   RelayItem,
   UserItem,
 } from './api';
 import { CommandPalette } from './components/CommandPalette';
 import { FloatingDock, TabKey } from './components/FloatingDock';
+import { MemberPortal } from './components/MemberPortal';
 import { QRCodeModal } from './components/QRCodeModal';
 
 function PathBadge({ path }: { path: string }) {
@@ -57,9 +60,21 @@ function PathBadge({ path }: { path: string }) {
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authed, setAuthed] = useState(false);
+  const [currentUser, setCurrentUser] = useState<UserItem | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [isOwner, setIsOwner] = useState(false);
+  const [oidcLogin, setOidcLogin] = useState<{ enabled: boolean; provider: string; displayName: string }>({
+    enabled: false, provider: 'github', displayName: 'GitHub',
+  });
   const [publicURL, setPublicURL] = useState(() => (typeof window !== 'undefined' ? window.location.origin : 'https://pg.example.com'));
+  const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
-  const [loginErr, setLoginErr] = useState('');
+  const [loginErr, setLoginErr] = useState(() => {
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('auth_error') || '';
+    }
+    return '';
+  });
 
   const [dark, setDark] = useState(() => localStorage.getItem('pg_theme') === 'dark');
   const [tab, setTab] = useState<TabKey>('overview');
@@ -78,6 +93,8 @@ export default function App() {
   const [relaySecret, setRelaySecret] = useState('');
   const [showSecret, setShowSecret] = useState(false);
   const [flows, setFlows] = useState<FlowEvent[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [auditQuery, setAuditQuery] = useState('');
   const [cidrPresets, setCidrPresets] = useState<CIDRPreset[]>([]);
   const [qrInvite, setQrInvite] = useState<InviteItem | null>(null);
 
@@ -97,10 +114,17 @@ export default function App() {
     protocols: 'tcp', ports: '22', note: '',
   });
   const [newGroup, setNewGroup] = useState({ name: '', description: '' });
-  const [newInvite, setNewInvite] = useState({ group_id: 'grp-visitors', role: 'visitor', name_prefix: '', max_uses: 1, node_ttl_hours: 0, note: '' });
+  const [newUser, setNewUser] = useState({ username: '', display_name: '', email: '', password: '', role: 'member', group_id: 'grp-visitors', note: '' });
+  const [newInvite, setNewInvite] = useState({ group_id: 'grp-visitors', role: 'visitor', name_prefix: '', max_uses: 1, node_ttl_hours: 0, auto_approve: false, note: '' });
   const [newRelay, setNewRelay] = useState({ name: '边缘中继-01', region: 'edge' as 'lan' | 'edge' | 'fallback', priority: 50, udp_addr: '', wss_url: '', cert_sha256: '', enabled: true });
   const [newPwd, setNewPwd] = useState('');
   const [retDays, setRetDays] = useState(30);
+  const [hostDomain, setHostDomain] = useState('pg');
+  const [requireApproval, setRequireApproval] = useState(false);
+  const [oidcCfg, setOidcCfg] = useState<OIDCSettings>({
+    enabled: false, provider: 'github', display_name: 'GitHub', issuer_url: '', client_id: '', client_secret: '',
+    has_client_secret: false, allowed_domains: '', auto_create_member: true, default_group_id: 'grp-visitors',
+  });
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -130,15 +154,24 @@ export default function App() {
     api('/api/v1/auth/me')
       .then((d) => {
         setAuthed(Boolean(d.authenticated));
+        setIsAdmin(Boolean(d.is_admin));
+        setIsOwner(Boolean(d.is_owner));
+        setCurrentUser(d.user || null);
         if (d.public_url) setPublicURL(d.public_url);
+        if (d.host_domain) setHostDomain(d.host_domain);
+        setOidcLogin({
+          enabled: Boolean(d.oidc_enabled),
+          provider: d.oidc_provider || 'github',
+          displayName: d.oidc_display_name || 'GitHub',
+        });
       })
       .finally(() => setAuthChecked(true));
   }, []);
 
   const loadAll = useCallback(async () => {
-    if (!authed) return;
+    if (!authed || !isAdmin) return;
     try {
-      const [ov, ns, rl, us, gs, invs, rls, pr, st] = await Promise.all([
+      const [ov, ns, rl, us, gs, invs, rls, pr, st, au] = await Promise.all([
         api(`/api/v1/overview?network_id=${encodeURIComponent(activeNetID)}`),
         api(`/api/v1/nodes?network_id=${encodeURIComponent(activeNetID)}`),
         api(`/api/v1/acl?network_id=${encodeURIComponent(activeNetID)}`),
@@ -148,6 +181,7 @@ export default function App() {
         api('/api/v1/relays'),
         api('/api/v1/cidr/presets'),
         api('/api/v1/settings'),
+        api(`/api/v1/audit?limit=150&q=${encodeURIComponent(auditQuery.trim())}`),
       ]);
       setOverview(ov);
       setNetworks(ov.networks || []);
@@ -160,14 +194,20 @@ export default function App() {
       setRelays(rls.relays || []);
       setRelaySecret(rls.relay_secret || '');
       setCidrPresets(pr.presets || []);
+      setAuditLogs(au.logs || []);
       if (st.audit_retention_days) setRetDays(Number(st.audit_retention_days) || 30);
+      if (st.host_domain) setHostDomain(st.host_domain);
+      setRequireApproval(Boolean(st.require_device_approval));
+      if (st.oidc) {
+        setOidcCfg((prev) => ({ ...st.oidc, client_secret: prev.client_secret || '' }));
+      }
     } catch (e: any) {
       if (String(e.message).includes('401')) setAuthed(false);
     }
-  }, [authed, activeNetID]);
+  }, [authed, isAdmin, activeNetID, auditQuery]);
 
   const loadFlows = useCallback(async () => {
-    if (!authed) return;
+    if (!authed || !isAdmin) return;
     const params = new URLSearchParams({ network_id: activeNetID, limit: '200' });
     if (flowFilter === 'active') params.set('active', 'true');
     if (flowFilter === 'blocked') params.set('action', 'blocked');
@@ -211,8 +251,11 @@ export default function App() {
     e.preventDefault();
     setLoginErr('');
     try {
-      await api('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ password }) });
+      const res = await api('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ username: username.trim() || 'admin', password }) });
       setAuthed(true);
+      setCurrentUser(res.user || null);
+      setIsAdmin(Boolean(res.is_admin));
+      setIsOwner(res.user?.role === 'owner');
       setPassword('');
     } catch (err: any) {
       setLoginErr(err.message || '登录失败');
@@ -222,6 +265,9 @@ export default function App() {
   const handleLogout = async () => {
     await api('/api/v1/auth/logout', { method: 'POST' });
     setAuthed(false);
+    setCurrentUser(null);
+    setIsAdmin(false);
+    setIsOwner(false);
   };
 
   if (!authChecked) {
@@ -231,32 +277,58 @@ export default function App() {
   if (!authed) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background p-4">
-        <form onSubmit={handleLogin} className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-xs">
-          <div className="flex items-center gap-2.5 mb-5">
+        <form onSubmit={handleLogin} className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-xs space-y-3">
+          <div className="flex items-center gap-2.5 mb-2">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-primary-foreground">
               <Shield className="h-5 w-5" />
             </div>
             <div>
               <h1 className="text-base font-semibold">PeerGate Console</h1>
-              <p className="text-xs text-muted-foreground">零信任私有组网控制面</p>
+              <p className="text-xs text-muted-foreground">零信任私有组网控制面 · 多用户门户</p>
             </div>
           </div>
-          <label className="block text-xs font-medium text-muted-foreground mb-1.5">管理员密码</label>
-          <input
-            type="password"
-            autoFocus
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="输入控制面管理员密码"
-            className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring"
-          />
-          {loginErr && <p className="mt-2 text-xs text-red-600">{loginErr}</p>}
-          <button type="submit" className="mt-4 w-full rounded-lg bg-primary py-2 text-sm font-medium text-primary-foreground hover:opacity-90">
-            登录控制台
+          <div>
+            <label className="block text-xs font-medium text-muted-foreground mb-1">用户名</label>
+            <input
+              type="text"
+              autoFocus
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="admin 或您的成员账号"
+              className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-muted-foreground mb-1">密码</label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="输入登录密码"
+              className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring"
+            />
+          </div>
+          {loginErr && <p className="text-xs text-red-600">{loginErr}</p>}
+          <button type="submit" className="w-full rounded-lg bg-primary py-2 text-sm font-medium text-primary-foreground hover:opacity-90">
+            登录
           </button>
+          {oidcLogin.enabled && (
+            <div className="pt-2 border-t border-border">
+              <a
+                href="/api/v1/auth/oidc/start"
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-border bg-muted/40 py-2 text-xs font-medium hover:bg-muted"
+              >
+                使用 {oidcLogin.displayName} 登录
+              </a>
+            </div>
+          )}
         </form>
       </div>
     );
+  }
+
+  if (!isAdmin && currentUser) {
+    return <MemberPortal user={currentUser} dark={dark} onToggleTheme={() => setDark((d) => !d)} onLogout={handleLogout} />;
   }
 
   const currentNet = networks.find((n) => n.id === activeNetID) || networks[0];
@@ -281,7 +353,9 @@ export default function App() {
                   {currentNet?.cidr || '10.8.0.0/24'}
                 </span>
               </div>
-              <p className="text-xs text-muted-foreground">{publicURL} · 控制面 v{overview?.version || '0.1.0'}</p>
+              <p className="text-xs text-muted-foreground">
+                {publicURL} · v{overview?.version || '0.2.0'} · {currentUser?.username || 'admin'} ({currentUser?.role || 'owner'})
+              </p>
             </div>
           </div>
 
@@ -428,16 +502,52 @@ export default function App() {
                         <div className="flex items-center gap-2">
                           <span className={`h-2 w-2 rounded-full ${n.online ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-600'}`} />
                           <span className="font-medium">{n.name}</span>
+                          {!n.approved && <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-600">待审批</span>}
                           {n.disabled && <span className="rounded bg-red-500/12 px-1.5 py-0.5 text-[10px] text-red-600">已禁用</span>}
                         </div>
                         <div className="mt-0.5 text-[11px] text-muted-foreground">
                           {n.display_name || n.username || '—'} · {n.role} {n.group_names?.length ? `· [${n.group_names.join(', ')}]` : ''}
                         </div>
+                        {(n.advertised_routes?.length > 0 || n.approved_routes?.length > 0) && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1">
+                            {Array.from(new Set([...(n.advertised_routes || []), ...(n.approved_routes || [])])).map((rt) => {
+                              const ok = (n.approved_routes || []).includes(rt);
+                              return (
+                                <button
+                                  key={rt}
+                                  title={ok ? '点击撤销该子网路由审批' : '点击批准转发该子网'}
+                                  onClick={async () => {
+                                    const next = ok
+                                      ? (n.approved_routes || []).filter((x) => x !== rt)
+                                      : [...(n.approved_routes || []), rt];
+                                    await api(`/api/v1/nodes/${n.id}/routes`, { method: 'PUT', body: JSON.stringify({ approved_routes: next }) });
+                                    loadAll();
+                                    notify(ok ? `已撤销子网 ${rt}` : `已批准转发子网 ${rt}`);
+                                  }}
+                                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                                    ok
+                                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                                      : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                                  }`}
+                                >
+                                  {ok ? '✓ ' : '待批 '}{rt}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 pr-3">
                         <button onClick={() => copy(n.overlay_ip, n.overlay_ip)} className="inline-flex items-center gap-1 font-mono hover:text-primary">
                           {n.overlay_ip} <Copy className="h-3 w-3 opacity-50" />
                         </button>
+                        {n.hostname && (
+                          <div>
+                            <button onClick={() => copy(n.hostname, n.hostname)} className="font-mono text-[10px] text-primary hover:underline">
+                              {n.hostname}
+                            </button>
+                          </div>
+                        )}
                         {n.direct_endpoints?.length > 0 && (
                           <div className="font-mono text-[10px] text-muted-foreground truncate max-w-[170px]" title={n.direct_endpoints.join(', ')}>
                             LAN: {n.direct_endpoints[0]}
@@ -458,6 +568,18 @@ export default function App() {
                       </td>
                       <td className="py-3 text-right">
                         <div className="inline-flex items-center gap-1">
+                          {!n.approved && (
+                            <button
+                              onClick={async () => {
+                                await api(`/api/v1/nodes/${n.id}/approve`, { method: 'POST', body: JSON.stringify({ approved: true }) });
+                                loadAll();
+                                notify(`已批准设备 ${n.name} 入网`);
+                              }}
+                              className="rounded-md bg-emerald-600 px-2 py-1 text-white hover:opacity-90"
+                            >
+                              批准
+                            </button>
+                          )}
                           <button
                             onClick={async () => {
                               await api(`/api/v1/nodes/${n.id}`, {
@@ -552,9 +674,18 @@ export default function App() {
                 <select value={newACL.dst_type} onChange={(e) => setNewACL({ ...newACL, dst_type: e.target.value as any, dst_id: '' })} className="rounded-lg border border-input bg-background px-2 py-1.5 text-xs">
                   <option value="node">目标: 设备</option>
                   <option value="group">目标: 分组</option>
+                  <option value="cidr">目标: 子网 CIDR</option>
                   <option value="all">目标: 全部</option>
                 </select>
-                {newACL.dst_type !== 'all' ? (
+                {newACL.dst_type === 'cidr' ? (
+                  <input
+                    required
+                    placeholder="目标私网 CIDR，如 192.168.1.0/24"
+                    value={newACL.dst_id}
+                    onChange={(e) => setNewACL({ ...newACL, dst_id: e.target.value })}
+                    className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs font-mono md:col-span-2"
+                  />
+                ) : newACL.dst_type !== 'all' ? (
                   <select value={newACL.dst_id} onChange={(e) => setNewACL({ ...newACL, dst_id: e.target.value })} className="rounded-lg border border-input bg-background px-2 py-1.5 text-xs md:col-span-2">
                     <option value="">选择目标...</option>
                     {newACL.dst_type === 'node' && nodes.map((n) => <option key={n.id} value={n.id}>{n.name} ({n.overlay_ip})</option>)}
@@ -660,7 +791,11 @@ export default function App() {
                 <input placeholder="设备前缀（如 dev-）" value={newInvite.name_prefix} onChange={(e) => setNewInvite({ ...newInvite, name_prefix: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
                 <input type="number" min={1} placeholder="可用次数" value={newInvite.max_uses} onChange={(e) => setNewInvite({ ...newInvite, max_uses: Number(e.target.value) || 1 })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
                 <input type="number" min={0} placeholder="设备有效小时 (0=永久)" value={newInvite.node_ttl_hours} onChange={(e) => setNewInvite({ ...newInvite, node_ttl_hours: Number(e.target.value) || 0 })} className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs" />
-                <button type="submit" className="rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground">生成邀请码 + 二维码</button>
+                <label className="flex items-center gap-1.5 text-xs text-muted-foreground px-1">
+                  <input type="checkbox" checked={newInvite.auto_approve} onChange={(e) => setNewInvite({ ...newInvite, auto_approve: e.target.checked })} />
+                  免审批直接放行
+                </label>
+                <button type="submit" className="col-span-2 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground">生成邀请码 + 二维码</button>
               </form>
 
               <div className="space-y-2 pt-2">
@@ -709,20 +844,77 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="rounded-xl border border-border bg-card p-5 space-y-2">
-                <h2 className="text-sm font-semibold">成员列表（{users.length}）</h2>
-                {users.map((u) => (
-                  <div key={u.id} className="flex items-center justify-between rounded-lg border border-border px-3 py-2 text-xs">
-                    <div>
-                      <span className="font-medium">{u.display_name || u.username}</span>
-                      <span className="ml-2 font-mono text-muted-foreground">{u.role}</span>
-                      {u.group_names?.length > 0 && <span className="ml-2 text-muted-foreground">[{u.group_names.join(', ')}]</span>}
+              <div className="rounded-xl border border-border bg-card p-5 space-y-3">
+                <h2 className="text-sm font-semibold">成员账号管理（{users.length}）</h2>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    try {
+                      await api('/api/v1/users', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          username: newUser.username,
+                          display_name: newUser.display_name,
+                          email: newUser.email,
+                          password: newUser.password,
+                          role: newUser.role,
+                          group_ids: newUser.group_id ? [newUser.group_id] : [],
+                          note: newUser.note,
+                        }),
+                      });
+                      setNewUser({ username: '', display_name: '', email: '', password: '', role: 'member', group_id: 'grp-visitors', note: '' });
+                      loadAll();
+                      notify('成员账号已创建，可直接登录自助门户');
+                    } catch (err: any) { notify(err.message); }
+                  }}
+                  className="grid grid-cols-2 gap-2 text-xs pb-3 border-b border-border"
+                >
+                  <input required placeholder="用户名 (如 alice)" value={newUser.username} onChange={(e) => setNewUser({ ...newUser, username: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5" />
+                  <input placeholder="显示名称" value={newUser.display_name} onChange={(e) => setNewUser({ ...newUser, display_name: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5" />
+                  <input type="password" placeholder="初始密码（>=6位，允许登录门户）" value={newUser.password} onChange={(e) => setNewUser({ ...newUser, password: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-1.5" />
+                  <select value={newUser.role} onChange={(e) => setNewUser({ ...newUser, role: e.target.value })} className="rounded-lg border border-input bg-background px-2 py-1.5">
+                    <option value="member">member（自助门户成员）</option>
+                    {isOwner && <option value="admin">admin（管理员）</option>}
+                    {isOwner && <option value="owner">owner（所有者）</option>}
+                  </select>
+                  <select value={newUser.group_id} onChange={(e) => setNewUser({ ...newUser, group_id: e.target.value })} className="rounded-lg border border-input bg-background px-2 py-1.5">
+                    <option value="">不自动进组</option>
+                    {groups.map((g) => <option key={g.id} value={g.id}>分组: {g.name}</option>)}
+                  </select>
+                  <button type="submit" className="rounded-lg bg-primary px-3 py-1.5 font-medium text-primary-foreground">创建账号</button>
+                </form>
+                <div className="space-y-1.5">
+                  {users.map((u) => (
+                    <div key={u.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs">
+                      <div>
+                        <span className="font-medium">{u.display_name || u.username}</span>
+                        <span className="ml-1.5 font-mono text-muted-foreground">@{u.username}</span>
+                        <span className="ml-2 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">{u.role}</span>
+                        {u.oidc_provider && <span className="ml-1 rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10px] text-indigo-600">{u.oidc_provider}</span>}
+                        {u.group_names?.length > 0 && <span className="ml-2 text-muted-foreground">[{u.group_names.join(', ')}]</span>}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={async () => {
+                            const pw = prompt(`为 ${u.username} 设置新登录密码（至少 6 位）：`);
+                            if (!pw) return;
+                            try {
+                              await api(`/api/v1/users/${u.id}/password`, { method: 'PUT', body: JSON.stringify({ password: pw }) });
+                              loadAll();
+                              notify(`已重置 ${u.username} 密码`);
+                            } catch (err: any) { notify(err.message); }
+                          }}
+                          className="text-primary hover:underline"
+                        >
+                          设密码
+                        </button>
+                        {u.id !== 'usr-admin' && (
+                          <button onClick={async () => { await api(`/api/v1/users/${u.id}`, { method: 'DELETE' }); loadAll(); }} className="text-red-600 hover:underline">删除</button>
+                        )}
+                      </div>
                     </div>
-                    {u.id !== 'usr-admin' && (
-                      <button onClick={async () => { await api(`/api/v1/users/${u.id}`, { method: 'DELETE' }); loadAll(); }} className="text-red-600">删除</button>
-                    )}
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             </div>
           </div>
@@ -987,31 +1179,150 @@ export default function App() {
           </div>
         )}
 
+        {/* ADMIN OPERATION AUDIT LOG */}
+        {tab === 'audit' && (
+          <div className="rounded-xl border border-border bg-card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold">管理与安全操作审计日志</h2>
+                <p className="text-xs text-muted-foreground">记录登录/防爆破限流、OIDC 认证、设备审批、子网路由授权、ACL 与用户变更</p>
+              </div>
+              <input
+                value={auditQuery}
+                onChange={(e) => setAuditQuery(e.target.value)}
+                placeholder="按操作者 / 动作 / IP 搜索..."
+                className="rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs w-56"
+              />
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b border-border text-left text-muted-foreground">
+                    <th className="py-2 pr-2">时间</th>
+                    <th className="py-2 pr-2">操作者</th>
+                    <th className="py-2 pr-2">动作</th>
+                    <th className="py-2 pr-2">目标</th>
+                    <th className="py-2 pr-2">详情</th>
+                    <th className="py-2">来源 IP</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditLogs.map((a) => (
+                    <tr key={a.id} className="border-b border-border/60 last:border-0">
+                      <td className="py-2 pr-2 text-muted-foreground whitespace-nowrap">{fmtTime(a.created_at)}</td>
+                      <td className="py-2 pr-2 font-medium">{a.actor_name} <span className="text-[10px] font-mono text-muted-foreground">{a.actor_role}</span></td>
+                      <td className="py-2 pr-2 font-mono">{a.action}</td>
+                      <td className="py-2 pr-2 font-mono text-muted-foreground">{a.target_type}:{a.target_id}</td>
+                      <td className="py-2 pr-2 text-muted-foreground">{a.detail || '—'}</td>
+                      <td className="py-2 font-mono text-muted-foreground">{a.remote_ip || '—'}</td>
+                    </tr>
+                  ))}
+                  {auditLogs.length === 0 && (
+                    <tr><td colSpan={6} className="py-10 text-center text-muted-foreground">暂无操作审计记录</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
         {/* SETTINGS */}
         {tab === 'settings' && (
-          <div className="max-w-xl rounded-xl border border-border bg-card p-5 space-y-4">
-            <h2 className="text-sm font-semibold">控制面设置</h2>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                try {
-                  await api('/api/v1/settings', { method: 'PUT', body: JSON.stringify({ new_password: newPwd, audit_retention_days: retDays }) });
-                  setNewPwd('');
-                  notify('设置已保存');
-                } catch (err: any) { notify(err.message); }
-              }}
-              className="space-y-3 text-xs"
-            >
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div className="rounded-xl border border-border bg-card p-5 space-y-4">
+              <h2 className="text-sm font-semibold">控制面与安全设置</h2>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  try {
+                    await api('/api/v1/settings', {
+                      method: 'PUT',
+                      body: JSON.stringify({
+                        new_password: newPwd,
+                        audit_retention_days: retDays,
+                        host_domain: hostDomain,
+                        require_device_approval: requireApproval,
+                      }),
+                    });
+                    setNewPwd('');
+                    loadAll();
+                    notify('控制面设置已保存');
+                  } catch (err: any) { notify(err.message); }
+                }}
+                className="space-y-3 text-xs"
+              >
+                <div>
+                  <label className="block text-muted-foreground mb-1">修改当前账号密码（留空则不改）</label>
+                  <input type="password" value={newPwd} onChange={(e) => setNewPwd(e.target.value)} placeholder="至少 6 位" className="w-full rounded-lg border border-input bg-background px-3 py-2" />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-muted-foreground mb-1">零冲突 hosts 域名后缀</label>
+                    <input value={hostDomain} onChange={(e) => setHostDomain(e.target.value)} placeholder="pg（生成 node.pg）" className="w-full rounded-lg border border-input bg-background px-3 py-2 font-mono" />
+                  </div>
+                  <div>
+                    <label className="block text-muted-foreground mb-1">审计日志保留天数</label>
+                    <input type="number" min={1} max={365} value={retDays} onChange={(e) => setRetDays(Number(e.target.value) || 30)} className="w-full rounded-lg border border-input bg-background px-3 py-2 font-mono" />
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5">
+                  <input type="checkbox" checked={requireApproval} onChange={(e) => setRequireApproval(e.target.checked)} />
+                  <span>开启「新设备入网需管理员审批」（非管理员设备入网后隔离，批准后 1 秒恢复互通）</span>
+                </label>
+                <button type="submit" className="rounded-lg bg-primary px-4 py-2 font-medium text-primary-foreground">保存基础设置</button>
+              </form>
+            </div>
+
+            <div className="rounded-xl border border-border bg-card p-5 space-y-4">
               <div>
-                <label className="block text-muted-foreground mb-1">修改管理员密码（留空则不改）</label>
-                <input type="password" value={newPwd} onChange={(e) => setNewPwd(e.target.value)} placeholder="至少 6 位" className="w-full rounded-lg border border-input bg-background px-3 py-2" />
+                <h2 className="text-sm font-semibold">OIDC / GitHub 单点登录（SSO）</h2>
+                <p className="text-xs text-muted-foreground">回调地址：<code className="font-mono">{publicURL}/api/v1/auth/oidc/callback</code></p>
               </div>
-              <div>
-                <label className="block text-muted-foreground mb-1">连接审计历史保留天数</label>
-                <input type="number" min={1} max={365} value={retDays} onChange={(e) => setRetDays(Number(e.target.value) || 30)} className="w-full rounded-lg border border-input bg-background px-3 py-2 font-mono" />
-              </div>
-              <button type="submit" className="rounded-lg bg-primary px-4 py-2 font-medium text-primary-foreground">保存设置</button>
-            </form>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  try {
+                    await api('/api/v1/settings', { method: 'PUT', body: JSON.stringify({ oidc: oidcCfg }) });
+                    setOidcCfg((c) => ({ ...c, client_secret: '' }));
+                    loadAll();
+                    notify('OIDC / GitHub 配置已保存');
+                  } catch (err: any) { notify(err.message); }
+                }}
+                className="space-y-2.5 text-xs"
+              >
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={oidcCfg.enabled} onChange={(e) => setOidcCfg({ ...oidcCfg, enabled: e.target.checked })} />
+                  <span>启用 OIDC / GitHub 登录</span>
+                </label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <select value={oidcCfg.provider} onChange={(e) => setOidcCfg({ ...oidcCfg, provider: e.target.value as any, display_name: e.target.value === 'github' ? 'GitHub' : 'OIDC SSO' })} className="rounded-lg border border-input bg-background px-2.5 py-2">
+                    <option value="github">GitHub OAuth App</option>
+                    <option value="oidc">通用 OIDC Provider</option>
+                  </select>
+                  <input placeholder="按钮显示名称" value={oidcCfg.display_name} onChange={(e) => setOidcCfg({ ...oidcCfg, display_name: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-2" />
+                </div>
+                {oidcCfg.provider === 'oidc' && (
+                  <input placeholder="Issuer URL (如 https://accounts.google.com)" value={oidcCfg.issuer_url} onChange={(e) => setOidcCfg({ ...oidcCfg, issuer_url: e.target.value })} className="w-full rounded-lg border border-input bg-background px-2.5 py-2 font-mono" />
+                )}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <input placeholder="Client ID" value={oidcCfg.client_id} onChange={(e) => setOidcCfg({ ...oidcCfg, client_id: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-2 font-mono" />
+                  <input type="password" placeholder={oidcCfg.has_client_secret ? '已配置（留空不改）' : 'Client Secret'} value={oidcCfg.client_secret || ''} onChange={(e) => setOidcCfg({ ...oidcCfg, client_secret: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-2 font-mono" />
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <input placeholder="允许的邮箱域名（逗号分隔，留空不限）" value={oidcCfg.allowed_domains} onChange={(e) => setOidcCfg({ ...oidcCfg, allowed_domains: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-2" />
+                  <select value={oidcCfg.default_group_id} onChange={(e) => setOidcCfg({ ...oidcCfg, default_group_id: e.target.value })} className="rounded-lg border border-input bg-background px-2.5 py-2">
+                    {groups.map((g) => <option key={g.id} value={g.id}>默认分组: {g.name}</option>)}
+                  </select>
+                </div>
+                <label className="flex items-center gap-2 text-muted-foreground">
+                  <input type="checkbox" checked={oidcCfg.auto_create_member} onChange={(e) => setOidcCfg({ ...oidcCfg, auto_create_member: e.target.checked })} />
+                  <span>首次 SSO 登录时自动创建 member 账号</span>
+                </label>
+                <button type="submit" disabled={!isOwner} className="rounded-lg bg-primary px-4 py-2 font-medium text-primary-foreground disabled:opacity-40">
+                  {isOwner ? '保存 SSO 配置' : '仅 Owner 可修改 SSO'}
+                </button>
+              </form>
+            </div>
           </div>
         )}
       </div>
@@ -1024,6 +1335,7 @@ export default function App() {
         onLogout={handleLogout}
         activeFlowsCount={overview?.active_flows ?? 0}
         blockedFlowsCount={overview?.blocked_flows ?? 0}
+        pendingNodesCount={overview?.pending_nodes ?? 0}
       />
 
       <QRCodeModal invite={qrInvite} publicURL={publicURL} onClose={() => setQrInvite(null)} />

@@ -9,5 +9,5 @@ func isPrivileged() bool {
 }
 
 func daemonHint() string {
-	return "未检测到后台守护进程，请以管理员身份运行 peergate daemon 或右键以管理员身份启动 PeerGate 桌面端"
+	return "未检测到后台守护进程：请以管理员身份运行 peergate service install 安装 Windows 系统服务（或运行 peergate daemon）"
 }

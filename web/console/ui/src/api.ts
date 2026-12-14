@@ -35,15 +35,19 @@ export interface NodeItem {
   display_name: string;
   group_names: string[];
   name: string;
+  hostname: string;
   role: string;
   overlay_ip: string;
   pub_key: string;
   direct_endpoints: string[];
+  advertised_routes: string[];
+  approved_routes: string[];
   os: string;
   arch: string;
   version: string;
   mode: string;
   online: boolean;
+  approved: boolean;
   primary_path: string;
   avg_rtt_ms: number;
   tx_bytes: number;
@@ -57,11 +61,15 @@ export interface UserItem {
   id: string;
   username: string;
   display_name: string;
+  email?: string;
   role: string;
   note: string;
+  has_password?: boolean;
+  oidc_provider?: string;
   disabled: boolean;
   group_ids: string[];
   group_names: string[];
+  last_login_at?: number;
 }
 
 export interface GroupItem {
@@ -84,6 +92,7 @@ export interface InviteItem {
   max_uses: number;
   used_count: number;
   node_ttl_hours: number;
+  auto_approve?: boolean;
   expires_at: number;
   note: string;
 }
@@ -97,12 +106,38 @@ export interface ACLRule {
   action: 'allow' | 'deny';
   src_type: 'all' | 'group' | 'user' | 'node';
   src_id: string;
-  dst_type: 'all' | 'group' | 'user' | 'node';
+  dst_type: 'all' | 'group' | 'user' | 'node' | 'cidr';
   dst_id: string;
   protocols: string;
   ports: string;
   note: string;
   expires_at: number;
+}
+
+export interface AuditLogItem {
+  id: string;
+  actor_user_id: string;
+  actor_name: string;
+  actor_role: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  detail: string;
+  remote_ip: string;
+  created_at: number;
+}
+
+export interface OIDCSettings {
+  enabled: boolean;
+  provider: 'github' | 'oidc';
+  display_name: string;
+  issuer_url: string;
+  client_id: string;
+  client_secret?: string;
+  has_client_secret?: boolean;
+  allowed_domains: string;
+  auto_create_member: boolean;
+  default_group_id: string;
 }
 
 export interface RelayItem {

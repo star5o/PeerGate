@@ -298,12 +298,14 @@ func ParsePortRanges(spec string) ([]PortRange, error) {
 type PeerInfo struct {
 	NodeID          string   `json:"node_id"`
 	Name            string   `json:"name"`
+	Hostname        string   `json:"hostname,omitempty"` // managed local hostname, e.g. gpu-01.pg
 	UserID          string   `json:"user_id"`
 	Username        string   `json:"username"`
 	Groups          []string `json:"groups"`
 	OverlayIP       string   `json:"overlay_ip"`
 	PubKey          string   `json:"pub_key"`
 	DirectEndpoints []string `json:"direct_endpoints"`
+	ApprovedRoutes  []string `json:"approved_routes,omitempty"` // LAN subnets reachable via this peer
 	Online          bool     `json:"online"`
 	OS              string   `json:"os"`
 	Role            string   `json:"role"`
@@ -314,8 +316,8 @@ type PeerInfo struct {
 type RelayInfo struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
-	Region     string `json:"region"`   // campus | bj | hk
-	Priority   int    `json:"priority"` // lower = preferred (campus=10, bj=50, hk=90)
+	Region     string `json:"region"`   // lan | edge | fallback
+	Priority   int    `json:"priority"` // lower = preferred (lan=10, edge=50, fallback=90)
 	UDPAddr    string `json:"udp_addr,omitempty"`
 	WSSURL     string `json:"wss_url,omitempty"`
 	CertSHA256 string `json:"cert_sha256,omitempty"`
@@ -331,26 +333,31 @@ type CompiledRule struct {
 	SrcNodeID  string      `json:"src_node_id"`
 	SrcName    string      `json:"src_name"`
 	SrcIP      string      `json:"src_ip"`
-	Protocols  []string    `json:"protocols"` // tcp, udp, icmp, all
+	DstCIDR    string      `json:"dst_cidr,omitempty"` // empty = local node overlay IP; CIDR = approved subnet target
+	Protocols  []string    `json:"protocols"`          // tcp, udp, icmp, all
 	PortRanges []PortRange `json:"port_ranges"`
 }
 
-// NodeConfigBundle is pushed from the Hong Kong control plane to each node and cached locally.
+// NodeConfigBundle is pushed from the control plane to each node and cached locally.
 type NodeConfigBundle struct {
-	ConfigVersion int64          `json:"config_version"`
-	GeneratedAt   int64          `json:"generated_at"`
-	NetworkID     string         `json:"network_id"`
-	NetworkName   string         `json:"network_name"`
-	NetworkCIDR   string         `json:"network_cidr"`
-	NodeID        string         `json:"node_id"`
-	NodeName      string         `json:"node_name"`
-	OverlayIP     string         `json:"overlay_ip"`
-	Role          string         `json:"role"`
-	DefaultAction string         `json:"default_action"` // deny (recommended) | allow
-	Peers         []PeerInfo     `json:"peers"`
-	InboundRules  []CompiledRule `json:"inbound_rules"`
-	Relays        []RelayInfo    `json:"relays"`
-	RelayTicket   RelayTicket    `json:"relay_ticket"`
+	ConfigVersion    int64          `json:"config_version"`
+	GeneratedAt      int64          `json:"generated_at"`
+	NetworkID        string         `json:"network_id"`
+	NetworkName      string         `json:"network_name"`
+	NetworkCIDR      string         `json:"network_cidr"`
+	HostDomain       string         `json:"host_domain,omitempty"` // default "pg"
+	NodeID           string         `json:"node_id"`
+	NodeName         string         `json:"node_name"`
+	OverlayIP        string         `json:"overlay_ip"`
+	Role             string         `json:"role"`
+	Approved         bool           `json:"approved"`
+	DefaultAction    string         `json:"default_action"` // deny (recommended) | allow
+	AdvertisedRoutes []string       `json:"advertised_routes,omitempty"`
+	ApprovedRoutes   []string       `json:"approved_routes,omitempty"`
+	Peers            []PeerInfo     `json:"peers"`
+	InboundRules     []CompiledRule `json:"inbound_rules"`
+	Relays           []RelayInfo    `json:"relays"`
+	RelayTicket      RelayTicket    `json:"relay_ticket"`
 }
 
 // PeerPathState is live runtime telemetry for a peer reported by a node.
@@ -390,16 +397,17 @@ type FlowEvent struct {
 
 // NodeHeartbeat is sent periodically from node to control plane over /ws/node.
 type NodeHeartbeat struct {
-	OS              string          `json:"os"`
-	Arch            string          `json:"arch"`
-	Version         string          `json:"version"`
-	Mode            string          `json:"mode"`
-	DirectEndpoints []string        `json:"direct_endpoints"`
-	PeerStates      []PeerPathState `json:"peer_states"`
-	PrimaryPath     string          `json:"primary_path"`
-	AvgRTTMs        float64         `json:"avg_rtt_ms"`
-	TxBytes         uint64          `json:"tx_bytes"`
-	RxBytes         uint64          `json:"rx_bytes"`
+	OS               string          `json:"os"`
+	Arch             string          `json:"arch"`
+	Version          string          `json:"version"`
+	Mode             string          `json:"mode"`
+	DirectEndpoints  []string        `json:"direct_endpoints"`
+	AdvertisedRoutes []string        `json:"advertised_routes,omitempty"`
+	PeerStates       []PeerPathState `json:"peer_states"`
+	PrimaryPath      string          `json:"primary_path"`
+	AvgRTTMs         float64         `json:"avg_rtt_ms"`
+	TxBytes          uint64          `json:"tx_bytes"`
+	RxBytes          uint64          `json:"rx_bytes"`
 }
 
 // WSMessage is the JSON envelope for /ws/node bidirectional control messages.

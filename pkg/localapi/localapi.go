@@ -42,6 +42,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/join", s.handleJoin)
 	mux.HandleFunc("POST /api/mode", s.handleMode)
 	mux.HandleFunc("POST /api/probe", s.handleProbe)
+	mux.HandleFunc("POST /api/routes", s.handleRoutes)
+	mux.HandleFunc("POST /api/hosts", s.handleHosts)
 	mux.HandleFunc("GET /api/flows", s.handleFlows)
 	mux.HandleFunc("/", s.handleAssets)
 	return mux
@@ -118,6 +120,36 @@ func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleProbe(w http.ResponseWriter, r *http.Request) {
 	s.eng.TriggerProbe()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Routes []string `json:"routes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.eng.SetAdvertisedRoutes(req.Routes); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.eng.Status())
+}
+
+func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.eng.SetManageHosts(req.Enabled); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.eng.Status())
 }
 
 func (s *Server) handleFlows(w http.ResponseWriter, r *http.Request) {
