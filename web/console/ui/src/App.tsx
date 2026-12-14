@@ -26,10 +26,12 @@ import {
   fmtTime,
   GroupItem,
   InviteItem,
+  isVersionOutdated,
   Network,
   NodeItem,
   OIDCSettings,
   RelayItem,
+  UpdateInfo,
   UserItem,
 } from './api';
 import { CommandPalette } from './components/CommandPalette';
@@ -92,6 +94,7 @@ export default function App() {
   const [invites, setInvites] = useState<InviteItem[]>([]);
   const [relays, setRelays] = useState<RelayItem[]>([]);
   const [relaySecret, setRelaySecret] = useState('');
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [showSecret, setShowSecret] = useState(false);
   const [flows, setFlows] = useState<FlowEvent[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
@@ -223,6 +226,23 @@ export default function App() {
     loadAll();
   }, [loadAll]);
 
+  const checkServerUpdate = useCallback(async (force = false) => {
+    if (!authed || !isAdmin) return;
+    try {
+      const info = await api<UpdateInfo>(`/api/v1/update${force ? '?force=1' : ''}`);
+      setUpdateInfo(info);
+      if (force) {
+        notify(info.update_available ? `发现新版本 v${info.latest_version}` : `当前已是最新版本 v${info.current_version}`);
+      }
+    } catch (err: any) {
+      if (force) notify('检查更新失败: ' + err.message);
+    }
+  }, [authed, isAdmin]);
+
+  useEffect(() => {
+    checkServerUpdate(false);
+  }, [checkServerUpdate]);
+
   useEffect(() => {
     loadFlows();
   }, [loadFlows]);
@@ -350,8 +370,26 @@ export default function App() {
                   {currentNet?.cidr || '10.8.0.0/24'}
                 </span>
               </div>
-              <p className="text-xs text-muted-foreground">
-                {publicURL} · v{overview?.version || '0.2.3'} · {currentUser?.username || 'admin'} ({currentUser?.role || 'owner'})
+              <p className="text-xs text-muted-foreground flex flex-wrap items-center gap-1.5">
+                <span>{publicURL} · v{overview?.version || '0.2.6'} · {currentUser?.username || 'admin'} ({currentUser?.role || 'owner'})</span>
+                {updateInfo?.update_available ? (
+                  <a
+                    href={updateInfo.release_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-700 hover:underline dark:text-amber-400"
+                  >
+                    新版本 v{updateInfo.latest_version} ↗
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => checkServerUpdate(true)}
+                    className="rounded border border-border px-1.5 py-0.5 text-[10px] hover:bg-muted"
+                  >
+                    检查更新
+                  </button>
+                )}
               </p>
             </div>
           </div>
@@ -488,7 +526,7 @@ export default function App() {
                     <th className="py-2 pr-3 font-medium">覆盖 IP</th>
                     <th className="py-2 pr-3 font-medium">状态与路径</th>
                     <th className="py-2 pr-3 font-medium">延迟 / 流量</th>
-                    <th className="py-2 pr-3 font-medium">系统 / 模式</th>
+                    <th className="py-2 pr-3 font-medium">系统 / 版本 / 模式</th>
                     <th className="py-2 text-right font-medium">操作</th>
                   </tr>
                 </thead>
@@ -560,7 +598,19 @@ export default function App() {
                         <div className="text-[10px] text-muted-foreground">{fmtBytes(n.tx_bytes)} / {fmtBytes(n.rx_bytes)}</div>
                       </td>
                       <td className="py-3 pr-3 text-muted-foreground">
-                        <div>{n.os || '—'} {n.arch}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{n.os || '—'} {n.arch}</span>
+                          {n.version && (
+                            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+                              v{n.version.replace(/^v/i, '')}
+                            </span>
+                          )}
+                          {isVersionOutdated(n.version, updateInfo?.latest_version || overview?.version) && (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-400">
+                              可更新
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[10px] font-mono">mode: {n.mode || 'auto'}</div>
                       </td>
                       <td className="py-3 text-right">
@@ -1030,9 +1080,32 @@ export default function App() {
                 {relays.map((r) => (
                   <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3.5 py-2.5 text-xs">
                     <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`h-2 w-2 rounded-full ${r.online ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-600'}`} title={r.online ? '在线' : '未探测到在线'} />
                         <span className="font-semibold">{r.name}</span>
                         <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">{r.region} · P{r.priority}</span>
+                        {r.version ? (
+                          <span className="rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary">
+                            v{r.version.replace(/^v/i, '')}
+                          </span>
+                        ) : (
+                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                            版本未知
+                          </span>
+                        )}
+                        {isVersionOutdated(r.version, updateInfo?.latest_version || overview?.version) && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-400">
+                            可更新
+                          </span>
+                        )}
+                        {r.online && (
+                          <span className="text-[10px] text-muted-foreground">
+                            {r.source === 'builtin' ? '内置' : r.source === 'client' ? '节点上报在线' : '直探在线'}
+                            {typeof r.active_peers === 'number' && r.active_peers > 0 ? ` · ${r.active_peers} 连接` : ''}
+                            {typeof r.avg_rtt_ms === 'number' && r.avg_rtt_ms > 0.2 ? ` · ${r.avg_rtt_ms.toFixed(1)} ms` : ''}
+                            {typeof r.relayed_bytes === 'number' && r.relayed_bytes > 0 ? ` · ${fmtBytes(r.relayed_bytes)}` : ''}
+                          </span>
+                        )}
                       </div>
                       <div className="font-mono text-muted-foreground">
                         {r.udp_addr ? `UDP: ${r.udp_addr}` : ''} {r.wss_url ? ` · WSS: ${r.wss_url}` : ''} {r.cert_sha256 ? ` · Pin: ${r.cert_sha256.slice(0, 12)}…` : ''}

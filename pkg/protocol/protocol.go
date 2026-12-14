@@ -16,6 +16,9 @@ import (
 	"golang.org/x/crypto/curve25519"
 )
 
+// Version is the canonical PeerGate release version (overridden at build time via -ldflags -X).
+var Version = "0.2.6"
+
 // Wire framing constants.
 // Magic "PG" (0x50, 0x47) is guaranteed disjoint from WireGuard packet type bytes (1..4).
 const (
@@ -210,7 +213,7 @@ func BuildRelayKeepalive(tsNano int64) []byte {
 	return buf
 }
 
-// RelayTicket is an HMAC-SHA256 signed stateless authorization token issued by the Hong Kong control plane.
+// RelayTicket is an HMAC-SHA256 signed stateless authorization token issued by the control plane.
 type RelayTicket struct {
 	NodeID    string `json:"node_id"`
 	PubKey    string `json:"pub_key"`
@@ -404,10 +407,12 @@ type NodeHeartbeat struct {
 	DirectEndpoints  []string        `json:"direct_endpoints"`
 	AdvertisedRoutes []string        `json:"advertised_routes,omitempty"`
 	PeerStates       []PeerPathState `json:"peer_states"`
-	PrimaryPath      string          `json:"primary_path"`
-	AvgRTTMs         float64         `json:"avg_rtt_ms"`
-	TxBytes          uint64          `json:"tx_bytes"`
-	RxBytes          uint64          `json:"rx_bytes"`
+	PrimaryPath      string             `json:"primary_path"`
+	AvgRTTMs         float64            `json:"avg_rtt_ms"`
+	TxBytes          uint64             `json:"tx_bytes"`
+	RxBytes          uint64             `json:"rx_bytes"`
+	RelayVersions    map[string]string  `json:"relay_versions,omitempty"`
+	RelayRTTMs       map[string]float64 `json:"relay_rtt_ms,omitempty"`
 }
 
 // WSMessage is the JSON envelope for /ws/node bidirectional control messages.

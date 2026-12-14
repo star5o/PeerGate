@@ -107,10 +107,11 @@ type relayClient struct {
 	udpRTTMs   float64
 	wsConn     *websocket.Conn
 	wsSendCh   chan []byte
-	wsAuthed   bool
-	wsSeen     time.Time
-	wsRTTMs    float64
-	closed     bool
+	wsAuthed      bool
+	wsSeen        time.Time
+	wsRTTMs       float64
+	remoteVersion string
+	closed        bool
 }
 
 // Options tunes PeerGateBind behavior (including test toggles for simulating network restrictions).
@@ -477,6 +478,49 @@ func (b *Bind) SnapshotPeerStates() ([]protocol.PeerPathState, string, float64, 
 		avgRTT = rttSum / float64(rttCnt)
 	}
 	return states, bestPath, avgRTT, b.txTotal.Load(), b.rxTotal.Load()
+}
+
+// SnapshotRelayTelemetry returns observed versions and live RTTs for reachable relays.
+// This lets the Control Plane display live versions even for private LAN relays it cannot probe directly.
+func (b *Bind) SnapshotRelayTelemetry() (map[string]string, map[string]float64) {
+	b.mu.RLock()
+	relays := make([]*relayClient, 0, len(b.relays))
+	for _, rc := range b.relays {
+		relays = append(relays, rc)
+	}
+	b.mu.RUnlock()
+
+	versions := map[string]string{}
+	rtts := map[string]float64{}
+	now := time.Now()
+	for _, rc := range relays {
+		rc.mu.RLock()
+		ver := rc.remoteVersion
+		udpOK := rc.udpAuthed && now.Sub(rc.udpSeen) < 45*time.Second
+		wsOK := rc.wsAuthed && now.Sub(rc.wsSeen) < 45*time.Second
+		rtt := 0.0
+		if udpOK && rc.udpRTTMs > 0 {
+			rtt = rc.udpRTTMs
+		} else if wsOK && rc.wsRTTMs > 0 {
+			rtt = rc.wsRTTMs
+		}
+		rc.mu.RUnlock()
+		if ver != "" {
+			versions[rc.info.ID] = ver
+		}
+		if rtt > 0 {
+			rtts[rc.info.ID] = rtt
+		} else if udpOK || wsOK {
+			rtts[rc.info.ID] = 0.1
+		}
+	}
+	if len(versions) == 0 {
+		versions = nil
+	}
+	if len(rtts) == 0 {
+		rtts = nil
+	}
+	return versions, rtts
 }
 
 // Send implements conn.Bind.Send, routing WireGuard packets through the best permitted path.
@@ -1045,9 +1089,16 @@ func (rc *relayClient) runWSSSession(ctx context.Context) error {
 		}
 	}
 
-	ws, _, err := dialer.DialContext(ctx, rc.info.WSSURL, nil)
+	ws, wsResp, err := dialer.DialContext(ctx, rc.info.WSSURL, nil)
 	if err != nil {
 		return err
+	}
+	if wsResp != nil {
+		if ver := strings.TrimSpace(wsResp.Header.Get("X-PeerGate-Version")); ver != "" {
+			rc.mu.Lock()
+			rc.remoteVersion = ver
+			rc.mu.Unlock()
+		}
 	}
 	defer ws.Close()
 

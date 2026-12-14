@@ -149,6 +149,34 @@ export interface RelayItem {
   wss_url: string;
   cert_sha256: string;
   enabled: boolean;
+  version?: string;
+  online?: boolean;
+  active_peers?: number;
+  relayed_bytes?: number;
+  avg_rtt_ms?: number;
+  source?: string;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes?: string;
+}
+
+export function isVersionOutdated(ver?: string, latest?: string): boolean {
+  if (!ver || !latest) return false;
+  const parse = (s: string) =>
+    s.trim().replace(/^v/i, '').split('-')[0].split('.').map((x) => parseInt(x, 10) || 0);
+  const a = parse(ver);
+  const b = parse(latest);
+  for (let i = 0; i < 3; i++) {
+    const va = a[i] || 0;
+    const vb = b[i] || 0;
+    if (va !== vb) return va < vb;
+  }
+  return false;
 }
 
 export interface FlowEvent {

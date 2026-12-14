@@ -24,7 +24,8 @@ import (
 	"github.com/star5o/peergate/pkg/protocol"
 )
 
-const Version = "0.2.3"
+// Version mirrors protocol.Version for backward compatibility with callers.
+var Version = protocol.Version
 
 type nodeConn struct {
 	nodeID    string
@@ -72,9 +73,11 @@ type Server struct {
 	limiter       *loginRateLimiter
 	oidcStates    *oidcStateStore
 
-	mu       sync.RWMutex
-	conns    map[string]*nodeConn // nodeID -> live control WS
-	upgrader websocket.Upgrader
+	mu             sync.RWMutex
+	conns          map[string]*nodeConn    // nodeID -> live control WS
+	relayClientObs map[string]relayRuntime // relayID -> observed by connected clients
+	relayProbeObs  map[string]relayRuntime // relayID -> directly probed /health
+	upgrader       websocket.Upgrader
 }
 
 // New creates a new PeerGate control plane server.
@@ -208,6 +211,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/audit", s.requireAdmin(s.handleListAudit))
 	mux.HandleFunc("GET /api/v1/settings", s.requireAdmin(s.handleGetSettings))
 	mux.HandleFunc("PUT /api/v1/settings", s.requireAdmin(s.handleUpdateSettings))
+	mux.HandleFunc("GET /api/v1/update", s.requireAdmin(s.handleCheckUpdate))
 
 	// SPA static UI fallback
 	mux.HandleFunc("/", s.handleSPA)
@@ -606,6 +610,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		case "heartbeat":
 			var hb protocol.NodeHeartbeat
 			if json.Unmarshal(env.Payload, &hb) == nil {
+				s.recordClientRelayTelemetry(hb)
 				changed, err := s.store.UpdateNodeHeartbeat(node.ID, hb)
 				if err == nil && changed {
 					go s.BroadcastNetwork(node.NetworkID)
@@ -1021,8 +1026,9 @@ func (s *Server) handleListRelays(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	enriched := s.enrichRelays(r.Context(), relays)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"relays":         relays,
+		"relays":         enriched,
 		"relay_secret":   s.store.RelaySecret(),
 		"hk_relay_stats": s.relayHub.Stats(),
 	})

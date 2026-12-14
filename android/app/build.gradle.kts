@@ -12,8 +12,8 @@ android {
         applicationId = "io.peergate.android"
         minSdk = 24
         targetSdk = 35
-        versionCode = (System.getenv("PEERGATE_VERSION_CODE")?.toIntOrNull()) ?: 7
-        versionName = System.getenv("PEERGATE_VERSION_NAME") ?: "0.2.5"
+        versionCode = (System.getenv("PEERGATE_VERSION_CODE")?.toIntOrNull()) ?: 8
+        versionName = System.getenv("PEERGATE_VERSION_NAME") ?: "0.2.6"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

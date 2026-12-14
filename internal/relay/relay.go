@@ -30,6 +30,7 @@ import (
 
 // Stats snapshots live relay operational counters.
 type Stats struct {
+	Version         string `json:"version"`
 	ActivePeers     int    `json:"active_peers"`
 	UDPPeers        int    `json:"udp_peers"`
 	WSSPeers        int    `json:"wss_peers"`
@@ -114,6 +115,7 @@ func (h *Hub) Stats() Stats {
 		}
 	}
 	return Stats{
+		Version:         protocol.Version,
 		ActivePeers:     active,
 		UDPPeers:        udpCnt,
 		WSSPeers:        wsCnt,
@@ -242,7 +244,9 @@ func (h *Hub) handleUDPData(addr *net.UDPAddr, frame []byte) {
 
 // ServeWS handles a WebSocket relay connection (/ws/relay).
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := h.upgrader.Upgrade(w, r, nil)
+	hdr := http.Header{}
+	hdr.Set("X-PeerGate-Version", protocol.Version)
+	conn, err := h.upgrader.Upgrade(w, r, hdr)
 	if err != nil {
 		return
 	}

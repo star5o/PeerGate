@@ -31,7 +31,7 @@ import (
 )
 
 // Version is the PeerGate release version (may be overridden at build time via -ldflags -X).
-var Version = "0.2.5"
+var Version = "0.2.6"
 
 const (
 	DefaultMTU = 1280
@@ -977,6 +977,7 @@ func (e *Engine) sendTelemetry(sendJSON func(any) error) error {
 	if bind != nil {
 		hb.DirectEndpoints = discoverDirectEndpoints(bind.DirectPort(), overlayCIDR)
 		hb.PeerStates, hb.PrimaryPath, hb.AvgRTTMs, hb.TxBytes, hb.RxBytes = bind.SnapshotPeerStates()
+		hb.RelayVersions, hb.RelayRTTMs = bind.SnapshotRelayTelemetry()
 	}
 	if err := sendJSON(protocol.WSMessage{Type: "heartbeat", Payload: hb}); err != nil {
 		return err
