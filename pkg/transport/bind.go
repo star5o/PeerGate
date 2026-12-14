@@ -86,8 +86,11 @@ type peerState struct {
 	directAddr      *net.UDPAddr
 	directSeen      time.Time
 	directRTTMs     float64
-	routeMode       string // optional pairwise policy: direct | relay | relay-fallback
-	routeRelayID    string // optional pinned relay ID for this peer
+	routeMode       string              // optional pairwise policy: direct | relay | relay-fallback
+	routeRelayID    string              // optional pinned relay ID for this peer
+	reachableRelays map[string]struct{} // relay IDs this peer is currently authenticated on (from control plane)
+	rxRelayID       string              // most recent relay ID we observed packets arriving from this peer on
+	rxRelaySeen     time.Time
 
 	activePath    string
 	activeRelayID string
@@ -387,6 +390,17 @@ func (b *Bind) ApplyConfig(peers []protocol.PeerInfo, relays []protocol.RelayInf
 		ps.directEndpoints = append([]string(nil), p.DirectEndpoints...)
 		ps.routeMode = strings.TrimSpace(p.RouteMode)
 		ps.routeRelayID = strings.TrimSpace(p.RouteRelayID)
+		if len(p.ReachableRelays) > 0 {
+			rr := make(map[string]struct{}, len(p.ReachableRelays))
+			for _, rid := range p.ReachableRelays {
+				if rid = strings.TrimSpace(rid); rid != "" {
+					rr[rid] = struct{}{}
+				}
+			}
+			ps.reachableRelays = rr
+		} else {
+			ps.reachableRelays = nil
+		}
 		nextPeers[pub] = ps
 		if p.OverlayIP != "" {
 			nextIP[p.OverlayIP] = pub
@@ -675,11 +689,9 @@ func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pa
 					return pt, nil, rc, ws, desc, r
 				}
 			}
-			// Graceful fallback if pinned relay is temporarily unreachable.
-			for _, tier := range []string{"lan", "edge", "fallback", ""} {
-				if rc, ws, pt, desc, r := b.findHealthyRelayLocked(tier); rc != nil {
-					return pt, nil, rc, ws, desc, r
-				}
+			// Graceful fallback if pinned relay is temporarily unreachable: prefer common healthy relay first.
+			if rc, ws, pt, desc, r := b.pickBestRelayForPeerLocked(ps); rc != nil {
+				return pt, nil, rc, ws, desc, r
 			}
 			return protocol.PathNone, nil, nil, false, "", 0
 
@@ -693,10 +705,8 @@ func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pa
 					return pt, nil, rc, ws, desc, r
 				}
 			}
-			for _, tier := range []string{"lan", "edge", "fallback", ""} {
-				if rc, ws, pt, desc, r := b.findHealthyRelayLocked(tier); rc != nil {
-					return pt, nil, rc, ws, desc, r
-				}
+			if rc, ws, pt, desc, r := b.pickBestRelayForPeerLocked(ps); rc != nil {
+				return pt, nil, rc, ws, desc, r
 			}
 			return protocol.PathNone, nil, nil, false, "", 0
 		}
@@ -716,8 +726,11 @@ func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pa
 	}
 
 	if mode == protocol.ModeDirectOnly {
-		// In strict direct-only mode, allow LAN relay only, never public relays.
-		if rc, ws, pt, desc, r := b.findHealthyRelayLocked("lan"); rc != nil {
+		// In strict direct-only mode, allow LAN relay only (prefer common LAN relay), never public relays.
+		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked("lan", ps, true); rc != nil {
+			return pt, nil, rc, ws, desc, r
+		}
+		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked("lan", ps, false); rc != nil {
 			return pt, nil, rc, ws, desc, r
 		}
 		return protocol.PathNone, nil, nil, false, "", 0
@@ -730,25 +743,49 @@ func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pa
 		}
 	}
 
-	// Mode-specific relay pinning
+	// Mode-specific relay pinning (prefer common relay in that tier first)
 	if mode == protocol.ModeRelay {
-		if rc, ws, pt, desc, r := b.findHealthyRelayLocked("edge"); rc != nil {
+		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked("edge", ps, true); rc != nil {
+			return pt, nil, rc, ws, desc, r
+		}
+		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked("edge", ps, false); rc != nil {
 			return pt, nil, rc, ws, desc, r
 		}
 	}
 	if mode == protocol.ModeFallback {
-		if rc, ws, pt, desc, r := b.findHealthyRelayLocked("fallback"); rc != nil {
+		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked("fallback", ps, true); rc != nil {
+			return pt, nil, rc, ws, desc, r
+		}
+		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked("fallback", ps, false); rc != nil {
 			return pt, nil, rc, ws, desc, r
 		}
 	}
 
-	// Auto tier order: P1 lan -> P2/P3 edge (UDP then WSS) -> P4 fallback (WSS) -> any healthy
-	for _, tier := range []string{"lan", "edge", "fallback", ""} {
-		if rc, ws, pt, desc, r := b.findHealthyRelayLocked(tier); rc != nil {
-			return pt, nil, rc, ws, desc, r
-		}
+	// Auto tier order: P1 lan -> P2/P3 edge -> P4 fallback -> any, strictly preferring
+	// relays where BOTH local node AND target peer are authenticated (prevents relay split-brain).
+	if rc, ws, pt, desc, r := b.pickBestRelayForPeerLocked(ps); rc != nil {
+		return pt, nil, rc, ws, desc, r
 	}
 	return protocol.PathNone, nil, nil, false, "", 0
+}
+
+func (b *Bind) pickBestRelayForPeerLocked(ps *peerState) (*relayClient, bool, string, string, float64) {
+	tiers := []string{"lan", "edge", "fallback", ""}
+	// Pass 1: pick the highest-priority relay reachable by BOTH local node and target peer.
+	if ps != nil && (len(ps.reachableRelays) > 0 || (ps.rxRelayID != "" && time.Since(ps.rxRelaySeen) < 35*time.Second)) {
+		for _, tier := range tiers {
+			if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked(tier, ps, true); rc != nil {
+				return rc, ws, pt, desc, r
+			}
+		}
+	}
+	// Pass 2: fallback to best locally healthy relay (e.g. legacy peer or initial startup before telemetry).
+	for _, tier := range tiers {
+		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked(tier, ps, false); rc != nil {
+			return rc, ws, pt, desc, r
+		}
+	}
+	return nil, false, protocol.PathNone, "", 0
 }
 
 func (b *Bind) findHealthyRelayByIDLocked(relayID string) (*relayClient, bool, string, string, float64) {
@@ -784,10 +821,32 @@ func (b *Bind) findHealthyRelayByIDLocked(relayID string) (*relayClient, bool, s
 	return nil, false, protocol.PathNone, "", 0
 }
 
+func (ps *peerState) peerReachesRelay(relayID string, now time.Time) bool {
+	if ps == nil {
+		return true
+	}
+	if ps.rxRelayID == relayID && now.Sub(ps.rxRelaySeen) < 35*time.Second {
+		return true
+	}
+	if len(ps.reachableRelays) == 0 {
+		return true
+	}
+	_, ok := ps.reachableRelays[relayID]
+	return ok
+}
+
 func (b *Bind) findHealthyRelayLocked(region string) (*relayClient, bool, string, string, float64) {
+	return b.findHealthyRelayForPeerLocked(region, nil, false)
+}
+
+func (b *Bind) findHealthyRelayForPeerLocked(region string, ps *peerState, requireCommon bool) (*relayClient, bool, string, string, float64) {
+	now := time.Now()
 	for _, id := range b.relayOrder {
 		rc, ok := b.relays[id]
 		if !ok {
+			continue
+		}
+		if requireCommon && !ps.peerReachesRelay(id, now) {
 			continue
 		}
 		tier := protocol.NormalizeRegion(rc.info.Region)
@@ -1125,6 +1184,9 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 			rc.udpAuthed = true
 			rc.udpSeen = time.Now()
 			rc.mu.Unlock()
+			rc.bind.mu.Lock()
+			rc.bind.refreshPeerPathsLocked()
+			rc.bind.mu.Unlock()
 			_, _ = uconn.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano()))
 		case protocol.TypeRelayKeepalive:
 			if n >= 12 {
@@ -1261,6 +1323,9 @@ func (rc *relayClient) runWSSSession(ctx context.Context) error {
 			rc.wsAuthed = true
 			rc.wsSeen = time.Now()
 			rc.mu.Unlock()
+			rc.bind.mu.Lock()
+			rc.bind.refreshPeerPathsLocked()
+			rc.bind.mu.Unlock()
 			select {
 			case sendCh <- protocol.BuildRelayKeepalive(time.Now().UnixNano()):
 			default:
@@ -1333,8 +1398,11 @@ func (rc *relayClient) deliverIncoming(frame []byte, viaWS bool) {
 	rc.bind.mu.Lock()
 	if ps, ok := rc.bind.peers[srcPub]; ok {
 		ps.rxBytes += uint64(len(wgPayload))
+		ps.rxRelayID = rc.info.ID
+		ps.rxRelaySeen = time.Now()
 		if ps.activePath == "" || ps.activePath == protocol.PathNone {
 			ps.activePath = pt
+			ps.activeRelayID = rc.info.ID
 		}
 	}
 	rc.bind.mu.Unlock()

@@ -337,6 +337,15 @@ func (s *Server) requireAdmin(fn http.HandlerFunc) http.HandlerFunc {
 
 // Live push & kick
 
+func (s *Server) compileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, error) {
+	bundle, err := s.store.CompileNodeBundle(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	s.injectPeerReachableRelays(bundle)
+	return bundle, nil
+}
+
 func (s *Server) BroadcastNetwork(networkID string) {
 	s.mu.RLock()
 	targets := make([]*nodeConn, 0, len(s.conns))
@@ -348,7 +357,7 @@ func (s *Server) BroadcastNetwork(networkID string) {
 	s.mu.RUnlock()
 
 	for _, nc := range targets {
-		bundle, err := s.store.CompileNodeBundle(nc.nodeID)
+		bundle, err := s.compileNodeBundle(nc.nodeID)
 		if err != nil {
 			s.KickNode(nc.nodeID, err.Error())
 			continue
@@ -494,7 +503,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	bundle, err := s.store.CompileNodeBundle(node.ID)
+	bundle, err := s.compileNodeBundle(node.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -522,7 +531,7 @@ func (s *Server) handleNodeConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid node token")
 		return
 	}
-	bundle, err := s.store.CompileNodeBundle(node.ID)
+	bundle, err := s.compileNodeBundle(node.ID)
 	if err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
@@ -540,7 +549,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid node token")
 		return
 	}
-	bundle, err := s.store.CompileNodeBundle(node.ID)
+	bundle, err := s.compileNodeBundle(node.ID)
 	if err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
@@ -618,9 +627,9 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			var hb protocol.NodeHeartbeat
 			if json.Unmarshal(env.Payload, &hb) == nil {
 				s.recordClientRelayTelemetry(hb)
-				s.recordNodeTopology(node.ID, hb)
+				relaysChanged := s.recordNodeTopology(node.ID, hb)
 				changed, err := s.store.UpdateNodeHeartbeat(node.ID, hb)
-				if err == nil && changed {
+				if err == nil && (changed || relaysChanged) {
 					go s.BroadcastNetwork(node.NetworkID)
 				}
 			}

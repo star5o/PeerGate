@@ -10,9 +10,10 @@ import (
 )
 
 type nodeTopoObs struct {
-	RelayRTTMs map[string]float64
-	JumpStats  *protocol.JumpRelayStatus
-	UpdatedAt  time.Time
+	RelayRTTMs      map[string]float64
+	ReachableRelays []string
+	JumpStats       *protocol.JumpRelayStatus
+	UpdatedAt       time.Time
 }
 
 type TopologyNode struct {
@@ -54,26 +55,63 @@ type TopologyRecommendation struct {
 	EstRTTMs  float64 `json:"est_rtt_ms"`
 }
 
-func (s *Server) recordNodeTopology(nodeID string, hb protocol.NodeHeartbeat) {
+// recordNodeTopology stores live per-node relay RTTs and jump-relay telemetry.
+// Returns true ONLY when the peer's set of reachable relay IDs changed (never on RTT jitter),
+// so the control plane can immediately push updated ReachableRelays to peers for common-relay routing.
+func (s *Server) recordNodeTopology(nodeID string, hb protocol.NodeHeartbeat) bool {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.nodeTopoObs == nil {
 		s.nodeTopoObs = make(map[string]nodeTopoObs)
 	}
+	prev := s.nodeTopoObs[nodeID]
 	obs := nodeTopoObs{UpdatedAt: now}
 	if len(hb.RelayRTTMs) > 0 {
 		cp := make(map[string]float64, len(hb.RelayRTTMs))
+		ids := make([]string, 0, len(hb.RelayRTTMs))
 		for k, v := range hb.RelayRTTMs {
 			cp[k] = v
+			if v > 0 {
+				ids = append(ids, k)
+			}
 		}
+		sort.Strings(ids)
 		obs.RelayRTTMs = cp
+		obs.ReachableRelays = ids
 	}
 	if hb.JumpRelay != nil {
 		cp := *hb.JumpRelay
 		obs.JumpStats = &cp
 	}
 	s.nodeTopoObs[nodeID] = obs
+	return !equalStringSlices(prev.ReachableRelays, obs.ReachableRelays)
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) injectPeerReachableRelays(bundle *protocol.NodeConfigBundle) {
+	if bundle == nil || len(bundle.Peers) == 0 {
+		return
+	}
+	now := time.Now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range bundle.Peers {
+		if obs, ok := s.nodeTopoObs[bundle.Peers[i].NodeID]; ok && now.Sub(obs.UpdatedAt) < 90*time.Second && len(obs.ReachableRelays) > 0 {
+			bundle.Peers[i].ReachableRelays = append([]string(nil), obs.ReachableRelays...)
+		}
+	}
 }
 
 func (s *Server) allRelaysEnriched(r *http.Request, networkID string) ([]RelayView, error) {

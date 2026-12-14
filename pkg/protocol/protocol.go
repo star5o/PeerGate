@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the canonical PeerGate release version (overridden at build time via -ldflags -X).
-var Version = "0.2.8"
+var Version = "0.2.9"
 
 // Wire framing constants.
 // Magic "PG" (0x50, 0x47) is guaranteed disjoint from WireGuard packet type bytes (1..4).
@@ -318,9 +318,10 @@ type PeerInfo struct {
 	Online          bool     `json:"online"`
 	OS              string   `json:"os"`
 	Role            string   `json:"role"`
-	AllowedPorts    string   `json:"allowed_ports,omitempty"` // human summary of what local node can access on this peer
-	RouteMode       string   `json:"route_mode,omitempty"`    // optional pairwise policy: direct | relay | relay-fallback
+	AllowedPorts    string   `json:"allowed_ports,omitempty"`    // human summary of what local node can access on this peer
+	RouteMode       string   `json:"route_mode,omitempty"`       // optional pairwise policy: direct | relay | relay-fallback
 	RouteRelayID    string   `json:"route_relay_id,omitempty"`
+	ReachableRelays []string `json:"reachable_relays,omitempty"` // sorted relay IDs this peer is currently authenticated on
 }
 
 // RelayInfo describes a stateless PeerGate L4 relay (standalone or node-hosted jump relay).

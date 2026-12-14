@@ -177,12 +177,36 @@ func TestPairwiseRoutePoliciesAndJumpRelayZeroTrust(t *testing.T) {
 			{PeerNodeID: nodeA.ID, PathType: protocol.PathLANRelay, RelayID: jumpRelayID, RTTMs: 8.8, DirectReachable: false},
 		},
 	})
-	srv.recordNodeTopology(nodeA.ID, protocol.NodeHeartbeat{
+	if !srv.recordNodeTopology(nodeA.ID, protocol.NodeHeartbeat{
 		RelayRTTMs: map[string]float64{jumpRelayID: 3.2, "relay-builtin-wss": 50.0},
-	})
-	srv.recordNodeTopology(nodeB.ID, protocol.NodeHeartbeat{
+	}) {
+		t.Fatalf("expected first relay set observation to report changed=true")
+	}
+	if srv.recordNodeTopology(nodeA.ID, protocol.NodeHeartbeat{
+		RelayRTTMs: map[string]float64{jumpRelayID: 3.4, "relay-builtin-wss": 51.5},
+	}) {
+		t.Fatalf("RTT-only jitter must not report relay set changed")
+	}
+	if !srv.recordNodeTopology(nodeB.ID, protocol.NodeHeartbeat{
 		RelayRTTMs: map[string]float64{jumpRelayID: 4.1, "relay-builtin-wss": 52.0},
-	})
+	}) {
+		t.Fatalf("expected nodeB first relay set to report changed=true")
+	}
+
+	// Verify Server.compileNodeBundle injects each peer's ReachableRelays for common-relay intersection routing.
+	enrichedA, err := srv.compileNodeBundle(nodeA.ID)
+	if err != nil {
+		t.Fatalf("compileNodeBundle A: %v", err)
+	}
+	var peerBRelays []string
+	for _, p := range enrichedA.Peers {
+		if p.NodeID == nodeB.ID {
+			peerBRelays = p.ReachableRelays
+		}
+	}
+	if len(peerBRelays) != 2 || peerBRelays[0] != jumpRelayID || peerBRelays[1] != "relay-builtin-wss" {
+		t.Fatalf("expected nodeB ReachableRelays [%s, relay-builtin-wss], got %v", jumpRelayID, peerBRelays)
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/topology?network_id=net-default", nil)
 	rr := httptest.NewRecorder()
