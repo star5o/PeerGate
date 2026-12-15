@@ -73,12 +73,13 @@ type Server struct {
 	limiter       *loginRateLimiter
 	oidcStates    *oidcStateStore
 
-	mu             sync.RWMutex
-	conns          map[string]*nodeConn    // nodeID -> live control WS
-	relayClientObs map[string]relayRuntime // relayID -> observed by connected clients
-	relayProbeObs  map[string]relayRuntime // relayID -> directly probed /health
-	nodeTopoObs    map[string]nodeTopoObs  // nodeID -> live relay RTTs & jump-relay stats
-	upgrader       websocket.Upgrader
+	mu                 sync.RWMutex
+	conns              map[string]*nodeConn    // nodeID -> live control WS
+	relayClientObs     map[string]relayRuntime // relayID -> observed by connected clients
+	relayProbeObs      map[string]relayRuntime // relayID -> directly probed /health
+	relayProbeInFlight map[string]bool         // relayID -> background /health probe running
+	nodeTopoObs        map[string]nodeTopoObs  // nodeID -> live relay RTTs & jump-relay stats
+	upgrader           websocket.Upgrader
 }
 
 // New creates a new PeerGate control plane server.
@@ -106,8 +107,24 @@ func (s *Server) RelayHub() *relay.Hub {
 	return s.relayHub
 }
 
-// StartBackground starts periodic cleanup (expired nodes, stale flow pruning, ticket refresh).
+// StartBackground starts periodic cleanup (expired nodes, stale flow pruning, ticket refresh)
+// and non-blocking external relay health probes.
 func (s *Server) StartBackground(ctx context.Context) {
+	// Warm external relay health cache immediately and refresh asynchronously every 20s.
+	s.probeAllExternalRelays()
+	probeTicker := time.NewTicker(20 * time.Second)
+	go func() {
+		defer probeTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-probeTicker.C:
+				s.probeAllExternalRelays()
+			}
+		}
+	}()
+
 	ticker := time.NewTicker(1 * time.Minute)
 	go func() {
 		defer ticker.Stop()
@@ -168,6 +185,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Admin endpoints (owner | admin)
 	mux.HandleFunc("GET /api/v1/overview", s.requireAdmin(s.handleOverview))
+	mux.HandleFunc("GET /api/v1/console/snapshot", s.requireAdmin(s.handleConsoleSnapshot))
 	mux.HandleFunc("GET /api/v1/cidr/presets", s.requireAdmin(s.handleCIDRPresets))
 	mux.HandleFunc("POST /api/v1/cidr/validate", s.requireAdmin(s.handleCIDRValidate))
 
@@ -671,6 +689,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	nodes, _ := s.store.ListNodes(netID)
 	rules, _ := s.store.ListACLRules(netID)
 	relays, _ := s.store.ListRelays()
+	writeJSON(w, http.StatusOK, s.buildOverviewData(netID, networks, nodes, rules, relays))
+}
+
+func (s *Server) buildOverviewData(netID string, networks []store.Network, nodes []store.Node, rules []store.ACLRule, relays []protocol.RelayInfo) map[string]any {
 	activeTrue := true
 	activeFlows, _ := s.store.ListFlowEvents(store.FlowFilter{NetworkID: netID, Active: &activeTrue, Limit: 100})
 	blockedFlows, _ := s.store.ListFlowEvents(store.FlowFilter{NetworkID: netID, Action: "blocked", Limit: 100})
@@ -695,7 +717,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		totalRx += n.RxBytes
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"version":                 Version,
 		"public_url":              s.publicBaseURL,
 		"host_domain":             s.store.HostDomain(),
@@ -714,7 +736,61 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"path_dist":               pathDist,
 		"hk_relay_stats":          s.relayHub.Stats(),
 		"config_version":          s.store.ConfigVersion(),
-	})
+	}
+}
+
+// handleConsoleSnapshot returns aggregated admin console data in a single round-trip,
+// replacing 10+ concurrent polling requests over high-latency links.
+func (s *Server) handleConsoleSnapshot(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	netID := q.Get("network_id")
+	networks, _ := s.store.ListNetworks()
+	if netID == "" && len(networks) > 0 {
+		netID = networks[0].ID
+	}
+	nodes, _ := s.store.ListNodes(netID)
+	rules, _ := s.store.ListACLRules(netID)
+	standaloneRelays, _ := s.store.ListRelays()
+	enrichedRelays, _ := s.allRelaysEnriched(r, netID)
+	users, _ := s.store.ListUsers()
+	groups, _ := s.store.ListGroups()
+	invites, _ := s.store.ListInvites(netID)
+
+	resp := map[string]any{
+		"overview":     s.buildOverviewData(netID, networks, nodes, rules, standaloneRelays),
+		"nodes":        nodes,
+		"rules":        rules,
+		"users":        users,
+		"groups":       groups,
+		"invites":      invites,
+		"relays":       enrichedRelays,
+		"relay_secret": s.store.RelaySecret(),
+	}
+
+	if q.Get("include_topology") == "1" {
+		if topo, err := s.buildTopologyData(netID, nodes, enrichedRelays); err == nil {
+			resp["topology"] = topo
+		}
+	}
+	if q.Get("include_audit") == "1" {
+		logs, _ := s.store.ListAuditLogs(strings.TrimSpace(q.Get("audit_q")), 150)
+		resp["audit_logs"] = logs
+	}
+	if q.Get("include_static") == "1" {
+		retDays, _ := s.store.GetSetting("audit_retention_days")
+		resp["cidr_presets"] = cidr.Presets()
+		resp["settings"] = map[string]any{
+			"public_url":              s.publicBaseURL,
+			"relay_secret":            s.store.RelaySecret(),
+			"audit_retention_days":    retDays,
+			"host_domain":             s.store.HostDomain(),
+			"require_device_approval": s.store.RequireDeviceApproval(),
+			"oidc":                    s.store.GetOIDCConfig(false),
+			"version":                 Version,
+		}
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleCIDRPresets(w http.ResponseWriter, r *http.Request) {

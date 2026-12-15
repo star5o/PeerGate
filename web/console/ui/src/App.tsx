@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronRight,
   Command,
@@ -175,48 +175,69 @@ export default function App() {
       .finally(() => setAuthChecked(true));
   }, []);
 
-  const loadAll = useCallback(async () => {
+  const staticLoadedRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const reqSeqRef = useRef(0);
+
+  const loadAll = useCallback(async (opts?: { background?: boolean; forceStatic?: boolean }) => {
     if (!authed || !isAdmin) return;
+    if (opts?.background && inFlightRef.current) return;
+    inFlightRef.current = true;
+    const seq = ++reqSeqRef.current;
     try {
-      const [ov, ns, rl, us, gs, invs, rls, pr, st, au, topo] = await Promise.all([
-        api(`/api/v1/overview?network_id=${encodeURIComponent(activeNetID)}`),
-        api(`/api/v1/nodes?network_id=${encodeURIComponent(activeNetID)}`),
-        api(`/api/v1/acl?network_id=${encodeURIComponent(activeNetID)}`),
-        api('/api/v1/users'),
-        api('/api/v1/groups'),
-        api(`/api/v1/invites?network_id=${encodeURIComponent(activeNetID)}`),
-        api(`/api/v1/relays?network_id=${encodeURIComponent(activeNetID)}`),
-        api('/api/v1/cidr/presets'),
-        api('/api/v1/settings'),
-        api(`/api/v1/audit?limit=150&q=${encodeURIComponent(auditQuery.trim())}`),
-        api(`/api/v1/topology?network_id=${encodeURIComponent(activeNetID)}`),
-      ]);
-      setOverview(ov);
-      setNetworks(ov.networks || []);
-      if (ov.network_id && ov.network_id !== activeNetID) setActiveNetID(ov.network_id);
-      setNodes(ns.nodes || []);
-      setRules(rl.rules || []);
-      setUsers(us.users || []);
-      setGroups(gs.groups || []);
-      setInvites(invs.invites || []);
-      setRelays(rls.relays || []);
-      setTopology(topo);
-      setRelaySecret(rls.relay_secret || '');
-      setCidrPresets(pr.presets || []);
-      setAuditLogs(au.logs || []);
-      if (st.audit_retention_days) setRetDays(Number(st.audit_retention_days) || 30);
-      if (st.host_domain) setHostDomain(st.host_domain);
-      setRequireApproval(Boolean(st.require_device_approval));
-      if (st.oidc) {
-        setOidcCfg((prev) => ({ ...st.oidc, client_secret: prev.client_secret || '' }));
+      const params = new URLSearchParams({ network_id: activeNetID });
+      const needTopo = (tab === 'devices' && devicesView === 'topology') || tab === 'relays';
+      const needAudit = tab === 'audit' && auditView === 'ops';
+      const needStatic = Boolean(opts?.forceStatic) || !staticLoadedRef.current || tab === 'settings';
+      if (needTopo) params.set('include_topology', '1');
+      if (needAudit) {
+        params.set('include_audit', '1');
+        if (auditQuery.trim()) params.set('audit_q', auditQuery.trim());
+      }
+      if (needStatic) params.set('include_static', '1');
+
+      const snap = await api<any>(`/api/v1/console/snapshot?${params.toString()}`);
+      if (seq !== reqSeqRef.current) return; // Ignore stale out-of-order response.
+
+      const ov = snap.overview;
+      if (ov) {
+        setOverview(ov);
+        setNetworks(ov.networks || []);
+        if (ov.network_id && ov.network_id !== activeNetID) setActiveNetID(ov.network_id);
+      }
+      setNodes(snap.nodes || []);
+      setRules(snap.rules || []);
+      setUsers(snap.users || []);
+      setGroups(snap.groups || []);
+      setInvites(snap.invites || []);
+      setRelays(snap.relays || []);
+      setRelaySecret(snap.relay_secret || '');
+      if (snap.topology) setTopology(snap.topology);
+      if (Array.isArray(snap.audit_logs)) setAuditLogs(snap.audit_logs);
+      if (Array.isArray(snap.cidr_presets)) {
+        setCidrPresets(snap.cidr_presets);
+        staticLoadedRef.current = true;
+      }
+      if (snap.settings) {
+        const st = snap.settings;
+        if (st.audit_retention_days) setRetDays(Number(st.audit_retention_days) || 30);
+        if (st.host_domain) setHostDomain(st.host_domain);
+        setRequireApproval(Boolean(st.require_device_approval));
+        if (st.oidc) {
+          setOidcCfg((prev) => ({ ...st.oidc, client_secret: prev.client_secret || '' }));
+        }
       }
     } catch (e: any) {
       if (String(e.message).includes('401')) setAuthed(false);
+    } finally {
+      if (seq === reqSeqRef.current) {
+        inFlightRef.current = false;
+      }
     }
-  }, [authed, isAdmin, activeNetID, auditQuery]);
+  }, [authed, isAdmin, activeNetID, tab, devicesView, auditView, auditQuery]);
 
   const loadFlows = useCallback(async () => {
-    if (!authed || !isAdmin) return;
+    if (!authed || !isAdmin || tab !== 'audit' || auditView !== 'flows') return;
     const params = new URLSearchParams({ network_id: activeNetID, limit: '200' });
     if (flowFilter === 'active') params.set('active', 'true');
     if (flowFilter === 'blocked') params.set('action', 'blocked');
@@ -225,10 +246,20 @@ export default function App() {
       const res = await api(`/api/v1/flows?${params.toString()}`);
       setFlows(res.flows || []);
     } catch (_) {}
-  }, [authed, isAdmin, activeNetID, flowFilter, flowQuery]);
+  }, [authed, isAdmin, activeNetID, tab, auditView, flowFilter, flowQuery]);
 
-  useEffect(() => { loadAll(); }, [loadAll]);
-  useEffect(() => { loadFlows(); }, [loadFlows]);
+  useEffect(() => {
+    const delay = tab === 'audit' && auditView === 'ops' && auditQuery ? 250 : 0;
+    const t = setTimeout(() => { loadAll(); }, delay);
+    return () => clearTimeout(t);
+  }, [loadAll, tab, auditView, auditQuery]);
+
+  useEffect(() => {
+    if (tab !== 'audit' || auditView !== 'flows') return;
+    const delay = flowQuery ? 250 : 0;
+    const t = setTimeout(() => { loadFlows(); }, delay);
+    return () => clearTimeout(t);
+  }, [loadFlows, tab, auditView, flowQuery]);
 
   const checkServerUpdate = useCallback(
     async (force = false) => {
@@ -249,13 +280,25 @@ export default function App() {
   useEffect(() => { checkServerUpdate(false); }, [checkServerUpdate]);
 
   useEffect(() => {
-    if (!authed) return;
-    const id = setInterval(() => {
-      loadAll();
+    if (!authed || !isAdmin) return;
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadAll({ background: true });
       loadFlows();
-    }, 5000);
-    return () => clearInterval(id);
-  }, [authed, loadAll, loadFlows]);
+    };
+    const id = setInterval(tick, 8000);
+    const onVis = () => {
+      if (!document.hidden) {
+        loadAll({ background: true });
+        loadFlows();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [authed, isAdmin, loadAll, loadFlows]);
 
   const hasLegacyAdminAllRule = useMemo(
     () =>

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/star5o/peergate/internal/store"
 	"github.com/star5o/peergate/pkg/protocol"
 )
 
@@ -167,10 +168,18 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	policies, err := s.store.ListPeerRoutePolicies(netID)
+	data, err := s.buildTopologyData(netID, nodes, relays)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	writeJSON(w, http.StatusOK, data)
+}
+
+func (s *Server) buildTopologyData(netID string, nodes []store.Node, relays []RelayView) (map[string]any, error) {
+	policies, err := s.store.ListPeerRoutePolicies(netID)
+	if err != nil {
+		return nil, err
 	}
 
 	now := time.Now()
@@ -292,13 +301,13 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"nodes":           topoNodes,
 		"relays":          relays,
 		"links":           links,
 		"policies":        policies,
 		"recommendations": recs,
-	})
+	}, nil
 }
 
 func (s *Server) handleListRoutePolicies(w http.ResponseWriter, r *http.Request) {

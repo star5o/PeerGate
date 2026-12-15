@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/star5o/peergate/internal/relay"
@@ -69,11 +68,56 @@ func (s *Server) recordClientRelayTelemetry(hb protocol.NodeHeartbeat) {
 	}
 }
 
-func (s *Server) enrichRelays(ctx context.Context, relays []protocol.RelayInfo) []RelayView {
+func (s *Server) triggerAsyncRelayProbe(info protocol.RelayInfo) {
+	if !info.Enabled || info.WSSURL == "" || info.Region == "lan" {
+		return
+	}
+	s.mu.Lock()
+	if s.relayProbeInFlight == nil {
+		s.relayProbeInFlight = make(map[string]bool)
+	}
+	if s.relayProbeInFlight[info.ID] {
+		s.mu.Unlock()
+		return
+	}
+	s.relayProbeInFlight[info.ID] = true
+	s.mu.Unlock()
+
+	go func(r protocol.RelayInfo) {
+		defer func() {
+			s.mu.Lock()
+			delete(s.relayProbeInFlight, r.ID)
+			s.mu.Unlock()
+		}()
+		res := probeRelayHealth(context.Background(), r)
+		s.mu.Lock()
+		if s.relayProbeObs == nil {
+			s.relayProbeObs = make(map[string]relayRuntime)
+		}
+		s.relayProbeObs[r.ID] = res
+		s.mu.Unlock()
+	}(info)
+}
+
+func (s *Server) probeAllExternalRelays() {
+	relays, err := s.store.ListRelays()
+	if err != nil {
+		return
+	}
+	for _, r := range relays {
+		if r.ID == "relay-builtin-wss" || (s.publicBaseURL != "" && strings.HasPrefix(strings.Replace(r.WSSURL, "wss://", "https://", 1), s.publicBaseURL)) {
+			continue
+		}
+		s.triggerAsyncRelayProbe(r)
+	}
+}
+
+// enrichRelays merges cached probe & client-observed telemetry without blocking HTTP handlers.
+// Stale external relay probes are refreshed asynchronously in the background (stale-while-revalidate).
+func (s *Server) enrichRelays(_ context.Context, relays []protocol.RelayInfo) []RelayView {
 	out := make([]RelayView, len(relays))
 	now := time.Now()
 
-	var wg sync.WaitGroup
 	for i, r := range relays {
 		out[i] = RelayView{RelayInfo: r}
 
@@ -101,44 +145,21 @@ func (s *Server) enrichRelays(ctx context.Context, relays []protocol.RelayInfo) 
 			out[i].Source = "client"
 		}
 
-		if hasProbe && now.Sub(pObs.ProbedAt) < 15*time.Second {
-			if pObs.Online {
-				out[i].Online = true
-				if pObs.Version != "" {
-					out[i].Version = pObs.Version
-				}
-				out[i].ActivePeers = pObs.ActivePeers
-				out[i].RelayedBytes = pObs.RelayedBytes
-				out[i].Source = "probe"
+		if hasProbe && now.Sub(pObs.ProbedAt) < 2*time.Minute && pObs.Online {
+			out[i].Online = true
+			if pObs.Version != "" {
+				out[i].Version = pObs.Version
 			}
-			continue
+			out[i].ActivePeers = pObs.ActivePeers
+			out[i].RelayedBytes = pObs.RelayedBytes
+			out[i].Source = "probe"
 		}
 
-		// Probe external relay /health concurrently (skip private/LAN-only when client already reported? No, fast 1.2s timeout handles both cleanly).
-		if r.Enabled && r.WSSURL != "" && r.Region != "lan" {
-			wg.Add(1)
-			go func(idx int, info protocol.RelayInfo) {
-				defer wg.Done()
-				res := probeRelayHealth(ctx, info)
-				s.mu.Lock()
-				if s.relayProbeObs == nil {
-					s.relayProbeObs = make(map[string]relayRuntime)
-				}
-				s.relayProbeObs[info.ID] = res
-				s.mu.Unlock()
-				if res.Online {
-					out[idx].Online = true
-					if res.Version != "" {
-						out[idx].Version = res.Version
-					}
-					out[idx].ActivePeers = res.ActivePeers
-					out[idx].RelayedBytes = res.RelayedBytes
-					out[idx].Source = "probe"
-				}
-			}(i, r)
+		// Kick off non-blocking background refresh when external probe cache is missing or older than 15s.
+		if r.Enabled && r.WSSURL != "" && r.Region != "lan" && (!hasProbe || now.Sub(pObs.ProbedAt) >= 15*time.Second) {
+			s.triggerAsyncRelayProbe(r)
 		}
 	}
-	wg.Wait()
 	return out
 }
 

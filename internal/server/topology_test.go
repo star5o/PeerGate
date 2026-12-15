@@ -236,4 +236,34 @@ func TestPairwiseRoutePoliciesAndJumpRelayZeroTrust(t *testing.T) {
 	if !foundRec {
 		t.Fatalf("expected lowest-RTT recommendation via %s (~7.3ms), got %+v", jumpRelayID, snap.Recommendations)
 	}
+
+	// Verify /api/v1/console/snapshot aggregates all sections and never blocks on unreachable external relays.
+	_, _ = st.UpsertRelay(protocol.RelayInfo{
+		ID:       "relay-unreachable-test",
+		Name:     "Unreachable Edge",
+		Region:   "edge",
+		Priority: 50,
+		WSSURL:   "wss://198.51.100.1:31443/ws/relay",
+		Enabled:  true,
+	})
+	t0 := time.Now()
+	sReq := httptest.NewRequest(http.MethodGet, "/api/v1/console/snapshot?network_id=net-default&include_topology=1&include_audit=1&include_static=1", nil)
+	sRR := httptest.NewRecorder()
+	srv.handleConsoleSnapshot(sRR, sReq)
+	elapsed := time.Since(t0)
+	if sRR.Code != http.StatusOK {
+		t.Fatalf("console snapshot HTTP %d: %s", sRR.Code, sRR.Body.String())
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("console snapshot blocked for %v (expected non-blocking <200ms)", elapsed)
+	}
+	var cSnap map[string]any
+	if err := json.Unmarshal(sRR.Body.Bytes(), &cSnap); err != nil {
+		t.Fatalf("decode console snapshot: %v", err)
+	}
+	for _, key := range []string{"overview", "nodes", "rules", "users", "groups", "invites", "relays", "topology", "audit_logs", "cidr_presets", "settings"} {
+		if _, ok := cSnap[key]; !ok {
+			t.Fatalf("console snapshot missing key %q", key)
+		}
+	}
 }
