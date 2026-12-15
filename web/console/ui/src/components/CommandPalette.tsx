@@ -7,10 +7,12 @@ interface Props {
   open: boolean;
   onClose: () => void;
   onNavigate: (tab: TabKey) => void;
+  onOpenShare: () => void;
+  onSelectNode: (node: NodeItem) => void;
   nodes: NodeItem[];
 }
 
-export function CommandPalette({ open, onClose, onNavigate, nodes }: Props) {
+export function CommandPalette({ open, onClose, onNavigate, onOpenShare, onSelectNode, nodes }: Props) {
   const [q, setQ] = useState('');
 
   useEffect(() => {
@@ -20,19 +22,23 @@ export function CommandPalette({ open, onClose, onNavigate, nodes }: Props) {
   if (!open) return null;
 
   const actions: { label: string; hint: string; run: () => void }[] = [
-    { label: '前往 概览', hint: 'Overview', run: () => onNavigate('overview') },
-    { label: '前往 设备列表', hint: 'Nodes', run: () => onNavigate('nodes') },
-    { label: '前往 拓扑探测与两两指定中转', hint: 'Topology & Jump', run: () => onNavigate('topology') },
-    { label: '前往 权限矩阵 (ACL)', hint: 'ACL', run: () => onNavigate('acl') },
-    { label: '前往 成员与生成邀请码', hint: 'Invites', run: () => onNavigate('users') },
-    { label: '前往 连接审计（谁连了谁）', hint: 'Flow Audit', run: () => onNavigate('flows') },
-    { label: '前往 管理操作审计日志', hint: 'Audit Log', run: () => onNavigate('audit') },
-    { label: '前往 中继节点管理', hint: 'Relays', run: () => onNavigate('relays') },
-    { label: '前往 自定义网络与 CIDR', hint: 'CIDR', run: () => onNavigate('networks') },
-    { label: '前往 系统设置', hint: 'Settings', run: () => onNavigate('settings') },
+    { label: '一键分享设备 / 邀请访客', hint: 'Share Access', run: () => onOpenShare() },
+    { label: '前往 设备与拓扑', hint: 'Devices & Topology', run: () => onNavigate('devices') },
+    { label: '前往 访问与分享（邀请 / 分组 / ACL）', hint: 'Access & ACL', run: () => onNavigate('access') },
+    { label: '前往 中继网络与跳板', hint: 'Relays', run: () => onNavigate('relays') },
+    { label: '前往 安全审计（连接流 / 操作日志）', hint: 'Audit', run: () => onNavigate('audit') },
+    { label: '前往 系统设置（账号 / CIDR / OIDC）', hint: 'Settings', run: () => onNavigate('settings') },
+    ...nodes.map((n) => ({
+      label: `查看设备详情: ${n.name} (${n.overlay_ip})`,
+      hint: n.online ? '在线' : '离线',
+      run: () => {
+        onNavigate('devices');
+        onSelectNode(n);
+      },
+    })),
     ...nodes.map((n) => ({
       label: `复制设备 IP: ${n.name} (${n.overlay_ip})`,
-      hint: n.online ? '在线' : '离线',
+      hint: 'Copy IP',
       run: () => navigator.clipboard?.writeText(n.overlay_ip),
     })),
   ].filter((a) => !q.trim() || a.label.toLowerCase().includes(q.toLowerCase()) || a.hint.toLowerCase().includes(q.toLowerCase()));
@@ -46,7 +52,7 @@ export function CommandPalette({ open, onClose, onNavigate, nodes }: Props) {
             autoFocus
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="搜索页面、设备名或覆盖 IP..."
+            placeholder="搜索功能、分享设备、节点名或 IP..."
             className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
           />
           <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 text-[10px] font-mono text-muted-foreground">ESC</kbd>

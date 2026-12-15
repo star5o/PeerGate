@@ -82,7 +82,42 @@ export interface GroupItem {
   id: string;
   name: string;
   description: string;
+  allowed_relays: string[];
+  disable_direct: boolean;
   member_count: number;
+}
+
+export interface EffectivePeerAccess {
+  node_id: string;
+  name: string;
+  hostname: string;
+  overlay_ip: string;
+  role: string;
+  online: boolean;
+  outbound_ports: string;
+  inbound_ports: string;
+  visibility: 'bidirectional' | 'outbound_only' | 'inbound_only';
+}
+
+export interface EffectiveRelayAccess {
+  id: string;
+  name: string;
+  region: string;
+  priority: number;
+  allowed: boolean;
+}
+
+export interface EffectiveAccessSummary {
+  subject_type: 'node' | 'group';
+  subject_id: string;
+  subject_name: string;
+  visible_peers: EffectivePeerAccess[];
+  hidden_node_count: number;
+  allowed_relays: EffectiveRelayAccess[];
+  blocked_relays: EffectiveRelayAccess[];
+  relay_restricted: boolean;
+  disable_direct: boolean;
+  warnings?: string[];
 }
 
 export interface InviteItem {

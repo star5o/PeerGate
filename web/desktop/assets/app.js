@@ -53,17 +53,26 @@
     return (i === 0 ? v : v.toFixed(1)) + ' ' + units[i];
   }
 
-  function pathBadge(pt) {
+  function shortRelayName(relayId) {
+    if (!relayId) return '';
+    const r = (lastStatus?.relays || []).find((x) => x.id === relayId);
+    const name = r ? r.name : relayId;
+    return name.replace(' (节点跳板)', '').replace('控制面内置备用中继 (WSS)', '备用 WSS');
+  }
+
+  function pathBadge(pt, relayId) {
+    const rn = relayId ? shortRelayName(relayId) : '';
+    const suffix = rn ? ` · ${esc(rn)}` : '';
     switch (pt) {
       case 'direct': return '<span class="pill green">局域网直连</span>';
       case 'lan-relay':
-      case 'campus-relay': return '<span class="pill green">内网中继</span>';
+      case 'campus-relay': return `<span class="pill green">内网中继${suffix}</span>`;
       case 'relay-udp':
-      case 'bj-udp': return '<span class="pill accent">边缘 UDP</span>';
+      case 'bj-udp': return `<span class="pill accent">边缘 UDP${suffix}</span>`;
       case 'relay-wss':
-      case 'bj-wss': return '<span class="pill amber">边缘 WSS</span>';
+      case 'bj-wss': return `<span class="pill amber">边缘 WSS${suffix}</span>`;
       case 'fallback-wss':
-      case 'hk-wss': return '<span class="pill amber">备用 WSS</span>';
+      case 'hk-wss': return `<span class="pill amber">备用 WSS${suffix}</span>`;
       default: return '<span class="pill">待机</span>';
     }
   }
@@ -83,25 +92,27 @@
   function renderPeerRow(p) {
     const dotCls = p.online ? 'ok' : '';
     const rtt = p.rtt_ms > 0 ? p.rtt_ms.toFixed(1) + ' ms' : '—';
-    const subs = p.approved_routes && p.approved_routes.length ? (' · 子网: ' + p.approved_routes.join(',')) : '';
-    const ports = (p.allowed_ports ? ('端口: ' + p.allowed_ports) : '仅入站') + subs;
-    const hostBadge = p.hostname ? `<span class="pill" style="cursor:pointer;margin-left:4px" data-copy="${esc(p.hostname)}" title="点击复制主机名">${esc(p.hostname)}</span>` : '';
+    const subs = p.approved_routes && p.approved_routes.length ? (' · 子网 ' + p.approved_routes.join(',')) : '';
+    const portText = !p.allowed_ports ? '仅入站' : (p.allowed_ports === '*' ? '全端口' : ('端口 ' + p.allowed_ports));
+    const ports = portText + subs;
+    const hostBadge = p.hostname ? `<span class="pill host-pill" data-copy="${esc(p.hostname)}" title="点击复制主机名">${esc(p.hostname)}</span>` : '';
     let routeBadge = '';
     if (p.route_mode === 'relay') {
-      const rn = (lastStatus?.relays || []).find((r) => r.id === p.route_relay_id)?.name || p.route_relay_id || '';
-      routeBadge = `<span class="pill accent" title="控制面两两指定中转">指定中转${rn ? ': ' + esc(rn.replace(' (节点跳板)', '')) : ''}</span>`;
+      const rn = shortRelayName(p.route_relay_id);
+      routeBadge = `<span class="pill accent" title="管理员策略强制经中继转发">${rn ? ('指定中转: ' + esc(rn)) : '策略: 仅中继'}</span>`;
     } else if (p.route_mode === 'relay-fallback') {
-      const rn = (lastStatus?.relays || []).find((r) => r.id === p.route_relay_id)?.name || p.route_relay_id || '';
-      routeBadge = `<span class="pill" title="直连优先，不通走指定中转">兜底: ${esc(rn.replace(' (节点跳板)', ''))}</span>`;
+      const rn = shortRelayName(p.route_relay_id);
+      routeBadge = `<span class="pill" title="直连优先，不通走指定中转">兜底: ${esc(rn)}</span>`;
     } else if (p.route_mode === 'direct') {
-      routeBadge = `<span class="pill green" title="控制面指定仅直连">策略: 仅直连</span>`;
+      routeBadge = `<span class="pill green" title="管理员策略指定仅直连">策略: 仅直连</span>`;
     }
+    const copyTarget = p.hostname || p.overlay_ip;
     return `<div class="peer-row">
-      <div class="peer-name"><span class="dot ${dotCls}"></span><span>${esc(p.name)}</span>${hostBadge}<span class="card-sub">${esc(p.os || p.role)}</span></div>
-      <div class="mono" style="cursor:pointer" data-copy="${esc(p.overlay_ip)}" title="点击复制 IP">${esc(p.overlay_ip)}</div>
-      <div>${pathBadge(p.path_type)} ${routeBadge} <span class="card-sub" style="margin-left:4px">${rtt}</span></div>
-      <div class="card-sub">${esc(ports)}</div>
-      <button class="btn" data-copy="${esc(p.hostname || p.overlay_ip)}">复制</button>
+      <div class="peer-name"><span class="dot ${dotCls}"></span><span class="peer-label">${esc(p.name)}</span>${hostBadge}</div>
+      <div class="mono peer-ip" data-copy="${esc(p.overlay_ip)}" title="点击复制 IP">${esc(p.overlay_ip)}</div>
+      <div class="peer-path">${pathBadge(p.path_type, p.relay_id)} ${routeBadge} <span class="card-sub rtt-text">${rtt}</span></div>
+      <div class="card-sub peer-ports" title="${esc(ports)}">${esc(ports)}</div>
+      <button class="btn btn-sm" data-copy="${esc(copyTarget)}" title="复制 ${esc(copyTarget)}">复制</button>
     </div>`;
   }
 
@@ -194,9 +205,20 @@
     $('statTx').textContent = fmtBytes(st.tx_bytes);
     $('statRx').textContent = fmtBytes(st.rx_bytes);
 
-    const peerHtml = peers.length ? peers.map(renderPeerRow).join('') : '<div class="empty">暂无已授权节点</div>';
+    const peerHtml = peers.length
+      ? peers.map(renderPeerRow).join('')
+      : (st.joined && !st.approved
+          ? '<div class="empty">设备已提交入网，正在等待管理员审批通过…</div>'
+          : '<div class="empty">暂无已授权节点</div>');
     $('overviewPeers').innerHTML = peerHtml;
     $('allPeers').innerHTML = peerHtml;
+
+    if ($('relayPolicySub')) {
+      const onlyLan = relays.length > 0 && relays.every((r) => r.region === 'lan' || r.region === 'campus');
+      $('relayPolicySub').textContent = onlyLan
+        ? '当前仅下发管理员白名单允许的内网中继节点（已按策略屏蔽公网中继）'
+        : '自动模式严格遵守：P0 局域网直连 → P1 内网跳板 → P2 边缘 UDP → P3 边缘 WSS → P4 备用 WSS';
+    }
 
     $('flowsBody').innerHTML = flows.length
       ? flows.map((f) => `<tr>

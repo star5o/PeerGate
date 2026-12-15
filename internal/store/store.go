@@ -53,11 +53,13 @@ type User struct {
 }
 
 type Group struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	MemberCount int    `json:"member_count"`
-	CreatedAt   int64  `json:"created_at"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Description   string   `json:"description"`
+	AllowedRelays []string `json:"allowed_relays"` // empty = all relays; "lan" = LAN/jump relays only; "none" = no relays; or explicit relay IDs
+	DisableDirect bool     `json:"disable_direct"` // true = force relay-only (no direct LAN probing/endpoints)
+	MemberCount   int      `json:"member_count"`
+	CreatedAt     int64    `json:"created_at"`
 }
 
 type Node struct {
@@ -363,6 +365,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_route_pair ON peer_route_policies(net
 		{"nodes", "relay_cert_sha256", "TEXT NOT NULL DEFAULT ''"},
 		{"nodes", "relay_active", "INTEGER NOT NULL DEFAULT 0"},
 		{"invites", "auto_approve", "INTEGER NOT NULL DEFAULT 0"},
+		{"groups", "allowed_relays_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"groups", "disable_direct", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, c := range cols {
 		if err := s.ensureColumn(c.table, c.col, c.def); err != nil {
@@ -462,10 +466,13 @@ func (s *Store) seed(defaultCIDR, publicBaseURL string) error {
 		if err != nil {
 			return err
 		}
-		// Seed explicit default admin allow-all ACL rule so policy is transparent.
+		// Seed explicit default admin ACL rules (admin<->admin and admin->servers) so visitors stay invisible by default.
 		_, _ = s.db.Exec(`INSERT INTO acl_rules(id, network_id, name, priority, enabled, action, src_type, src_id, dst_type, dst_id, protocols, ports, note, expires_at, created_at)
-			VALUES(?,?,?,?,1,'allow','group','grp-admins','all','','all','*','管理员可访问全网所有设备与端口',0,?)`,
-			"acl-admin-all", "net-default", "管理员全放行", 10, now)
+			VALUES(?,?,?,?,1,'allow','group','grp-admins','group','grp-admins','all','*','管理员个人设备间全端口互通（对访客默认隐身）',0,?)`,
+			"acl-admin-all", "net-default", "管理员设备互通", 10, now)
+		_, _ = s.db.Exec(`INSERT INTO acl_rules(id, network_id, name, priority, enabled, action, src_type, src_id, dst_type, dst_id, protocols, ports, note, expires_at, created_at)
+			VALUES(?,?,?,?,1,'allow','group','grp-admins','group','grp-servers','all','*','管理员可访问全部服务器节点',0,?)`,
+			"acl-admin-servers", "net-default", "管理员访问服务器", 12, now)
 	}
 
 	// Ensure control-plane built-in fallback WSS relay entry exists.
@@ -612,10 +619,13 @@ func (s *Store) CreateNetwork(name, rawCIDR, defaultAction, description string) 
 	if err != nil {
 		return nil, err
 	}
-	// Seed default admin allow rule for the new network.
+	// Seed default admin allow rules for the new network (admin<->admin + admin->servers; visitors remain isolated).
 	_, _ = s.db.Exec(`INSERT INTO acl_rules(id, network_id, name, priority, enabled, action, src_type, src_id, dst_type, dst_id, protocols, ports, note, expires_at, created_at)
-		VALUES(?,?,?,?,1,'allow','group','grp-admins','all','','all','*','管理员全放行',0,?)`,
-		"acl-"+shortID(), id, "管理员全放行", 10, now)
+		VALUES(?,?,?,?,1,'allow','group','grp-admins','group','grp-admins','all','*','管理员个人设备间全端口互通',0,?)`,
+		"acl-"+shortID(), id, "管理员设备互通", 10, now)
+	_, _ = s.db.Exec(`INSERT INTO acl_rules(id, network_id, name, priority, enabled, action, src_type, src_id, dst_type, dst_id, protocols, ports, note, expires_at, created_at)
+		VALUES(?,?,?,?,1,'allow','group','grp-admins','group','grp-servers','all','*','管理员可访问全部服务器节点',0,?)`,
+		"acl-"+shortID(), id, "管理员访问服务器", 12, now)
 	s.BumpConfigVersion()
 	return s.GetNetwork(id)
 }
@@ -842,7 +852,7 @@ func (s *Store) DeleteUser(id string) error {
 
 func (s *Store) ListGroups() ([]Group, error) {
 	rows, err := s.db.Query(`
-		SELECT g.id, g.name, g.description, g.created_at, COUNT(ug.user_id)
+		SELECT g.id, g.name, g.description, g.allowed_relays_json, g.disable_direct, g.created_at, COUNT(ug.user_id)
 		FROM groups g
 		LEFT JOIN user_groups ug ON ug.group_id = g.id
 		GROUP BY g.id
@@ -854,27 +864,110 @@ func (s *Store) ListGroups() ([]Group, error) {
 	var out []Group
 	for rows.Next() {
 		var g Group
-		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &g.CreatedAt, &g.MemberCount); err != nil {
+		var arJSON string
+		var disDirect int
+		if err := rows.Scan(&g.ID, &g.Name, &g.Description, &arJSON, &disDirect, &g.CreatedAt, &g.MemberCount); err != nil {
 			return nil, err
 		}
+		_ = json.Unmarshal([]byte(arJSON), &g.AllowedRelays)
+		if g.AllowedRelays == nil {
+			g.AllowedRelays = []string{}
+		}
+		g.DisableDirect = disDirect != 0
 		out = append(out, g)
 	}
 	return out, nil
 }
 
+func (s *Store) GetGroup(id string) (*Group, error) {
+	groups, err := s.ListGroups()
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range groups {
+		if g.ID == id {
+			cp := g
+			return &cp, nil
+		}
+	}
+	return nil, sql.ErrNoRows
+}
+
+func sanitizeRelayAllowlist(list []string) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(list))
+	for _, raw := range list {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
 func (s *Store) CreateGroup(name, description string) (*Group, error) {
+	return s.CreateGroupWithPolicy(name, description, nil, false)
+}
+
+func (s *Store) CreateGroupWithPolicy(name, description string, allowedRelays []string, disableDirect bool) (*Group, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return nil, errors.New("group name required")
 	}
+	cleanRelays := sanitizeRelayAllowlist(allowedRelays)
+	arJSON, _ := json.Marshal(cleanRelays)
+	disDirect := 0
+	if disableDirect {
+		disDirect = 1
+	}
 	id := "grp-" + shortID()
 	now := time.Now().Unix()
-	_, err := s.db.Exec(`INSERT INTO groups(id, name, description, created_at) VALUES(?,?,?,?)`, id, name, strings.TrimSpace(description), now)
+	_, err := s.db.Exec(`INSERT INTO groups(id, name, description, allowed_relays_json, disable_direct, created_at) VALUES(?,?,?,?,?,?)`,
+		id, name, strings.TrimSpace(description), string(arJSON), disDirect, now)
 	if err != nil {
 		return nil, err
 	}
 	s.BumpConfigVersion()
-	return &Group{ID: id, Name: name, Description: description, CreatedAt: now}, nil
+	return &Group{
+		ID:            id,
+		Name:          name,
+		Description:   strings.TrimSpace(description),
+		AllowedRelays: cleanRelays,
+		DisableDirect: disableDirect,
+		CreatedAt:     now,
+	}, nil
+}
+
+func (s *Store) UpdateGroup(id, name, description string, allowedRelays []string, disableDirect bool) (*Group, error) {
+	cur, err := s.GetGroup(id)
+	if err != nil {
+		return nil, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = cur.Name
+	}
+	if id == "grp-admins" {
+		name = cur.Name
+	}
+	cleanRelays := sanitizeRelayAllowlist(allowedRelays)
+	arJSON, _ := json.Marshal(cleanRelays)
+	disDirect := 0
+	if disableDirect {
+		disDirect = 1
+	}
+	_, err = s.db.Exec(`UPDATE groups SET name=?, description=?, allowed_relays_json=?, disable_direct=? WHERE id=?`,
+		name, strings.TrimSpace(description), string(arJSON), disDirect, id)
+	if err != nil {
+		return nil, err
+	}
+	s.BumpConfigVersion()
+	return s.GetGroup(id)
 }
 
 func (s *Store) DeleteGroup(id string) error {
@@ -1738,6 +1831,13 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 	}
 
 	userGroupIDs := s.loadUserGroupIDs()
+	allGroups, _ := s.ListGroups()
+	groupsByID := make(map[string]Group, len(allGroups))
+	for _, g := range allGroups {
+		groupsByID[g.ID] = g
+	}
+	targetRelayPol := resolveNodeRelayPolicy(*target, groupsByID, userGroupIDs)
+
 	activeNodes := make([]Node, 0, len(allNodes))
 	for _, n := range allNodes {
 		if n.Disabled || !n.Approved || (n.ExpiresAt > 0 && now.Unix() > n.ExpiresAt) {
@@ -1842,18 +1942,30 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 			Role:            peer.Role,
 			AllowedPorts:    summaryPorts,
 		}
+		peerRelayPol := resolveNodeRelayPolicy(peer, groupsByID, userGroupIDs)
 		if pol, ok := pairPolicies[peer.ID]; ok {
 			pi.RouteMode = pol.Mode
 			pi.RouteRelayID = pol.RelayID
+		} else if targetRelayPol.disableDirect || peerRelayPol.disableDirect {
+			// Group policy enforces relay-only forwarding (no direct endpoints leaked or probed).
+			pi.RouteMode = protocol.RouteModeRelay
+			pi.RouteRelayID = ""
+			pi.DirectEndpoints = nil
 		}
 		visiblePeers = append(visiblePeers, pi)
 	}
 
 	enabledRelays := make([]protocol.RelayInfo, 0, len(relays))
+	hasStandaloneRelay := false
 	for _, r := range relays {
-		if r.Enabled {
-			enabledRelays = append(enabledRelays, r)
+		if !r.Enabled {
+			continue
 		}
+		if !targetRelayPol.allows(r) {
+			continue
+		}
+		enabledRelays = append(enabledRelays, r)
+		hasStandaloneRelay = true
 	}
 
 	// Synthesize active node jump-relays (excluding target itself) and issue per-relay zero-trust tickets.
@@ -1861,6 +1973,9 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 	jumpRelays, jumpNodes := s.SynthesizedJumpRelays(target.NetworkID)
 	for _, jr := range jumpRelays {
 		if jr.NodeID == target.ID {
+			continue
+		}
+		if !targetRelayPol.allows(jr) {
 			continue
 		}
 		enabledRelays = append(enabledRelays, jr)
@@ -1877,13 +1992,18 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 	}
 	sort.Slice(enabledRelays, func(i, j int) bool { return enabledRelays[i].Priority < enabledRelays[j].Priority })
 
-	ticket := protocol.RelayTicket{
-		NodeID:    target.ID,
-		PubKey:    target.PubKey,
-		NetworkID: target.NetworkID,
-		ExpiresAt: now.Add(24 * time.Hour).Unix(),
+	// Only sign the global standalone/builtin relay ticket if this node is allowed to use at least one non-jump relay.
+	// When restricted purely to jump-relays (e.g. LAN-only visitors), omit the global ticket so public relays cryptographically reject it.
+	var ticket protocol.RelayTicket
+	if hasStandaloneRelay {
+		ticket = protocol.RelayTicket{
+			NodeID:    target.ID,
+			PubKey:    target.PubKey,
+			NetworkID: target.NetworkID,
+			ExpiresAt: now.Add(24 * time.Hour).Unix(),
+		}
+		ticket.Sign(s.RelaySecret())
 	}
-	ticket.Sign(s.RelaySecret())
 
 	var jumpCfg *protocol.JumpRelayConfig
 	if target.RelayEnabled && target.RelaySecret != "" {

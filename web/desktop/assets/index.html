@@ -31,7 +31,7 @@
           <circle cx="52" cy="37" r="2.2" fill="#10B981"/>
         </svg>
         <span>PeerGate</span>
-        <button class="brand-sub" id="versionBadge" type="button" title="点击检查更新">v0.2.8<span class="upd-dot" id="updateDot"></span></button>
+        <button class="brand-sub" id="versionBadge" type="button" title="点击检查更新">v0.3.0<span class="upd-dot" id="updateDot"></span></button>
       </div>
 
       <nav class="nav" id="nav">
@@ -163,8 +163,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">四级自动选路策略</div>
-                <div class="card-sub">自动模式严格遵守：P0 局域网直连 → P1 内网中继 → P2 边缘 UDP → P3 边缘 WSS → P4 控制面备用 WSS</div>
+                <div class="card-title">可用中继节点与自动选路策略</div>
+                <div class="card-sub" id="relayPolicySub">自动模式严格遵守：P0 局域网直连 → P1 内网跳板 → P2 边缘 UDP → P3 边缘 WSS → P4 备用 WSS</div>
               </div>
             </div>
             <div class="table-wrap">
@@ -216,9 +216,9 @@
           <div class="card onboard-guide">
             <div class="card-title" style="margin-bottom:6px">3 步快速入网指引</div>
             <ol class="guide-steps">
-              <li>登录管理员部署的 <b>PeerGate Web 控制台</b>，在左侧「邀请码」页面生成一个邀请码（如 <code>PG-XXXX-XXXX</code>）。</li>
-              <li>在下方填入控制台地址与邀请码，可自定义本机名称（生成 <code>名称.pg</code> 主机名）。</li>
-              <li>点击 <b>「加入并自动连接」</b>，首次使用会弹出系统管理员授权以安装后台服务（之后升级全自动免密）。</li>
+              <li>向管理员索取控制台地址与 <b>邀请码</b>（管理员可在控制台右上角「分享设备 / 邀请访客」一键生成，如 <code>PG-XXXX-XXXX</code>）。</li>
+              <li>在下方填入控制台地址与邀请码，可自定义本机名称（自动生成 <code>名称.pg</code> 主机名）。</li>
+              <li>点击 <b>「加入并自动连接」</b>，首次连接会弹出系统授权安装后台服务（之后开关与更新全自动免密）。</li>
             </ol>
           </div>
           <div class="card">

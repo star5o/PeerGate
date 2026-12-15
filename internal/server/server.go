@@ -184,11 +184,14 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/v1/groups", s.requireAdmin(s.handleListGroups))
 	mux.HandleFunc("POST /api/v1/groups", s.requireAdmin(s.handleCreateGroup))
+	mux.HandleFunc("PUT /api/v1/groups/{id}", s.requireAdmin(s.handleUpdateGroup))
+	mux.HandleFunc("GET /api/v1/groups/{id}/effective-access", s.requireAdmin(s.handleGroupEffectiveAccess))
 	mux.HandleFunc("DELETE /api/v1/groups/{id}", s.requireAdmin(s.handleDeleteGroup))
 
 	mux.HandleFunc("GET /api/v1/nodes", s.requireAdmin(s.handleListNodes))
 	mux.HandleFunc("POST /api/v1/nodes", s.requireAdmin(s.handleCreateNode))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}", s.requireAdmin(s.handleUpdateNode))
+	mux.HandleFunc("GET /api/v1/nodes/{id}/effective-access", s.requireAdmin(s.handleNodeEffectiveAccess))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/approve", s.requireAdmin(s.handleApproveNode))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/routes", s.requireAdmin(s.handleApproveNodeRoutes))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/jump-relay", s.requireAdmin(s.handleSetNodeJumpRelay))
@@ -213,6 +216,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/acl", s.requireAdmin(s.handleCreateACL))
 	mux.HandleFunc("PUT /api/v1/acl/{id}", s.requireAdmin(s.handleUpdateACL))
 	mux.HandleFunc("DELETE /api/v1/acl/{id}", s.requireAdmin(s.handleDeleteACL))
+	mux.HandleFunc("POST /api/v1/acl/tighten-admin-default", s.requireAdmin(s.handleTightenAdminDefault))
+	mux.HandleFunc("POST /api/v1/share-access", s.requireAdmin(s.handleShareAccess))
 
 	mux.HandleFunc("GET /api/v1/flows", s.requireAdmin(s.handleListFlows))
 	mux.HandleFunc("GET /api/v1/audit", s.requireAdmin(s.handleListAudit))
@@ -895,14 +900,16 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name        string `json:"name"`
-		Description string `json:"description"`
+		Name          string   `json:"name"`
+		Description   string   `json:"description"`
+		AllowedRelays []string `json:"allowed_relays"`
+		DisableDirect bool     `json:"disable_direct"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	g, err := s.store.CreateGroup(req.Name, req.Description)
+	g, err := s.store.CreateGroupWithPolicy(req.Name, req.Description, req.AllowedRelays, req.DisableDirect)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
