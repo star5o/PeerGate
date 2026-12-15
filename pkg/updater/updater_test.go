@@ -100,3 +100,34 @@ func TestCheckAndDownloadVerified(t *testing.T) {
 		t.Fatalf("replaced binary mismatch: %q", string(got2))
 	}
 }
+
+func TestCheckWithControlPlaneProxy(t *testing.T) {
+	var hits int
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/updates/latest" {
+			http.NotFound(w, r)
+			return
+		}
+		hits++
+		_ = json.NewEncoder(w).Encode(UpdateInfo{
+			CurrentVersion:  "0.2.10",
+			LatestVersion:   "0.3.2",
+			UpdateAvailable: true,
+			ReleaseURL:      "https://github.com/star5o/PeerGate/releases/tag/v0.3.2",
+			ReleaseNotes:    "Cached from control plane",
+			AssetName:       "PeerGate-Setup-x64.exe",
+			AssetURL:        "https://github.com/star5o/PeerGate/releases/download/v0.3.2/PeerGate-Setup-x64.exe",
+			ChecksumsURL:    "https://github.com/star5o/PeerGate/releases/download/v0.3.2/SHA256SUMS.txt",
+		})
+	}))
+	defer cpSrv.Close()
+
+	t.Setenv("PEERGATE_UPDATE_API", "")
+	info, err := CheckForPlatformWithServer(context.Background(), cpSrv.URL, "0.2.10", "desktop", "windows", "amd64", true)
+	if err != nil {
+		t.Fatalf("CheckForPlatformWithServer failed: %v", err)
+	}
+	if hits != 1 || !info.UpdateAvailable || info.LatestVersion != "0.3.2" || !info.CanAutoApply {
+		t.Fatalf("unexpected control-plane UpdateInfo: hits=%d info=%+v", hits, info)
+	}
+}

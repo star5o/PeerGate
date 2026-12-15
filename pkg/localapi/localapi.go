@@ -216,7 +216,11 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		component = "cli"
 	}
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
-	info, err := updater.Check(r.Context(), engine.Version, component, force)
+	serverURL := ""
+	if s.eng != nil {
+		serverURL = s.eng.Status().ServerURL
+	}
+	info, err := updater.CheckWithServer(r.Context(), serverURL, engine.Version, component, force)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return

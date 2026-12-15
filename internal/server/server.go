@@ -165,6 +165,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Public & Node endpoints
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/updates/latest", s.handlePublicUpdateLatest)
 	mux.HandleFunc("GET /api/v1/auth/providers", s.handleAuthProviders)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)

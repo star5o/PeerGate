@@ -59,7 +59,8 @@ Name: "{autodesktop}\PeerGate"; Filename: "{app}\peergate-desktop.exe"; IconFile
 
 [Run]
 Filename: "{app}\peergate.exe"; Parameters: "service install"; StatusMsg: "Registering PeerGate Windows background service..."; Flags: runhidden waituntilterminated; Tasks: installservice
-Filename: "{app}\peergate-desktop.exe"; Description: "Launch PeerGate"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\peergate.exe"; Parameters: "service install"; StatusMsg: "Restoring PeerGate Windows background service..."; Flags: runhidden waituntilterminated; Check: ShouldRestoreService
+Filename: "{app}\peergate-desktop.exe"; Description: "Launch PeerGate"; Flags: nowait postinstall runasoriginaluser
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/F /IM peergate-desktop.exe"; Flags: runhidden waituntilterminated; RunOnceId: "StopPeerGateDesktop"
@@ -69,11 +70,20 @@ Filename: "{app}\peergate.exe"; Parameters: "service uninstall"; Flags: runhidde
 const
   EnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
 
+var
+  ServiceExistedBeforeUpgrade: Boolean;
+
+function ShouldRestoreService: Boolean;
+begin
+  Result := ServiceExistedBeforeUpgrade and (not WizardIsTaskSelected('installservice'));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
   Result := '';
+  ServiceExistedBeforeUpgrade := Exec(ExpandConstant('{sys}\sc.exe'), 'query PeerGate', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
   { Gracefully stop any running PeerGate desktop or service before upgrading binaries }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM peergate-desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop PeerGate', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

@@ -75,10 +75,10 @@ func main() {
 		uiHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/update":
-				handleDesktopUpdateCheck(w, r)
+				handleDesktopUpdateCheck(w, r, eng.Status().ServerURL)
 				return
 			case r.Method == http.MethodPost && r.URL.Path == "/api/update/apply":
-				handleDesktopUpdateApply(w, r, "", func() {
+				handleDesktopUpdateApply(w, r, "", eng.Status().ServerURL, func() {
 					if quitDesktop != nil {
 						quitDesktop()
 					}
@@ -394,10 +394,10 @@ func newAttachedHandler(daemonURL, statePath string, assets http.Handler, quitFu
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/update":
-			handleDesktopUpdateCheck(w, r)
+			handleDesktopUpdateCheck(w, r, resolveDesktopServerURL(daemonURL, statePath))
 			return
 		case r.Method == http.MethodPost && r.URL.Path == "/api/update/apply":
-			handleDesktopUpdateApply(w, r, daemonURL, quitFunc)
+			handleDesktopUpdateApply(w, r, daemonURL, resolveDesktopServerURL(daemonURL, statePath), quitFunc)
 			return
 		case r.Method == http.MethodPost && r.URL.Path == "/api/open-url":
 			handleOpenURL(w, r)
@@ -687,6 +687,13 @@ func syncDaemonVersion(daemonURL, statePath string) {
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
+}
+
+func resolveDesktopServerURL(daemonURL, statePath string) string {
+	if snap, ok := getDaemonStatus(daemonURL); ok && strings.TrimSpace(snap.ServerURL) != "" {
+		return snap.ServerURL
+	}
+	return engine.New(engine.Options{StatePath: statePath}).Status().ServerURL
 }
 
 func envOr(k, fallback string) string {

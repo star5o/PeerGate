@@ -512,12 +512,14 @@ func cmdUpdate(args []string) {
 	force := fs.Bool("force", false, "Reinstall even if already on the latest version")
 	asJSON := fs.Bool("json", false, "Output update check info as JSON")
 	apiAddr := fs.String("api", envOr("PEERGATE_LOCAL_API", defaultLocalAPI), "Local daemon API URL")
+	statePath := fs.String("state", engine.DefaultStatePath(), "State file path")
 	_ = fs.Parse(args)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	info, err := updater.Check(ctx, engine.Version, "cli", true)
+	serverURL := fetchStatus(*apiAddr, *statePath).ServerURL
+	info, err := updater.CheckWithServer(ctx, serverURL, engine.Version, "cli", true)
 	if err != nil {
 		log.Fatalf("update check failed: %v", err)
 	}

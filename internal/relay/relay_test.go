@@ -216,3 +216,48 @@ func TestUDPToUDPInPlaceForwarding(t *testing.T) {
 		}
 	}
 }
+
+func TestUnauthenticatedUDPKeepaliveAndDataTriggerReauth(t *testing.T) {
+	const secret = "test-relay-secret-reauth"
+	hub := NewHub(secret)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	udpAddrStr, err := hub.ServeUDP(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ServeUDP: %v", err)
+	}
+
+	c, err := net.Dial("udp4", udpAddrStr)
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer c.Close()
+
+	// 1. Unauthenticated keepalive (simulating a client still running after a relay restart)
+	// MUST receive TypeRelayReauth instead of a keepalive echo.
+	if _, err := c.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano())); err != nil {
+		t.Fatalf("write keepalive: %v", err)
+	}
+	buf := make([]byte, 256)
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := c.Read(buf)
+	if err != nil {
+		t.Fatalf("expected TypeRelayReauth reply, got err=%v", err)
+	}
+	if n != protocol.FrameHeaderSize || !protocol.IsPeerGateFrame(buf[:n]) || buf[2] != protocol.TypeRelayReauth {
+		t.Fatalf("expected 4-byte TypeRelayReauth, got len=%d frame=%x", n, buf[:n])
+	}
+
+	// 2. Unauthenticated data frame MUST also trigger TypeRelayReauth (and be counted as dropped).
+	var dstPub [32]byte
+	if _, err := c.Write(protocol.BuildRelayDataFrame(dstPub, []byte("wg-handshake"))); err != nil {
+		t.Fatalf("write data: %v", err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = c.Read(buf)
+	if err != nil || n != protocol.FrameHeaderSize || buf[2] != protocol.TypeRelayReauth {
+		t.Fatalf("expected TypeRelayReauth on unauthenticated data, got len=%d err=%v", n, err)
+	}
+}

@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the canonical PeerGate release version (overridden at build time via -ldflags -X).
-var Version = "0.3.1"
+var Version = "0.3.2"
 
 // Wire framing constants.
 // Magic "PG" (0x50, 0x47) is guaranteed disjoint from WireGuard packet type bytes (1..4).
@@ -36,6 +36,7 @@ const (
 	TypeRelayAuthOK    byte = 0x11
 	TypeRelayData      byte = 0x12
 	TypeRelayKeepalive byte = 0x13
+	TypeRelayReauth    byte = 0x14
 )
 
 // Default ports strictly within 30000-32767.

@@ -1332,6 +1332,7 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 	}()
 
 	buf := make([]byte, 65535)
+	var lastReauth time.Time
 	for {
 		_ = uconn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		n, err := uconn.Read(buf)
@@ -1352,6 +1353,14 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 			rc.bind.refreshPeerPathsLocked()
 			rc.bind.mu.Unlock()
 			_, _ = uconn.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano()))
+		case protocol.TypeRelayReauth:
+			rc.mu.Lock()
+			rc.udpAuthed = false
+			rc.mu.Unlock()
+			if time.Since(lastReauth) >= time.Second {
+				lastReauth = time.Now()
+				sendAuth()
+			}
 		case protocol.TypeRelayKeepalive:
 			if n >= 12 {
 				sentNs := int64(binary.BigEndian.Uint64(buf[4:12]))

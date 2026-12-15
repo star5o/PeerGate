@@ -182,7 +182,12 @@ input, textarea, code, pre, .hero-ip, .mono, td, .upd-notes {
   border-radius: 14px;
   box-shadow: var(--shadow);
   padding: 16px 18px;
+  overflow: hidden;
 }
+.modal-card .card-head { align-items: flex-start; }
+.modal-card .card-head > div { min-width: 0; flex: 1; }
+.modal-card .card-sub { overflow-wrap: anywhere; word-break: break-word; }
+.modal-card .card-head .btn { flex-shrink: 0; white-space: nowrap; }
 .upd-notes {
   margin: 10px 0 14px;
   padding: 10px 12px;
@@ -488,7 +493,7 @@ input, textarea, code, pre, .hero-ip, .mono, td, .upd-notes {
 .peer-list { display: flex; flex-direction: column; gap: 7px; }
 .peer-row {
   display: grid;
-  grid-template-columns: minmax(150px, 1.35fr) 110px minmax(160px, 1.35fr) minmax(72px, 0.7fr) auto;
+  grid-template-columns: minmax(200px, 1.85fr) 106px minmax(145px, 1.15fr) minmax(56px, 0.55fr) auto;
   align-items: center;
   gap: 10px;
   padding: 10px 13px;
@@ -499,8 +504,8 @@ input, textarea, code, pre, .hero-ip, .mono, td, .upd-notes {
 }
 .peer-row:hover { border-color: var(--line); background: var(--card); }
 .peer-name { font-weight: 600; display: flex; align-items: center; gap: 7px; min-width: 0; }
-.peer-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.host-pill { cursor: pointer; font-family: var(--code); font-size: 10.5px; flex-shrink: 0; }
+.peer-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+.host-pill { cursor: pointer; font-family: var(--code); font-size: 10.5px; flex: 0 1 auto; max-width: 118px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .host-pill:hover { background: var(--pill-hover); color: var(--fg); }
 .peer-ip { cursor: pointer; white-space: nowrap; }
 .peer-ip:hover { color: var(--accent); }

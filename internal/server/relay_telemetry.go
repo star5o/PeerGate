@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
 
@@ -226,7 +227,36 @@ func relayHealthURL(wssURL string) string {
 
 func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
-	info, err := updater.Check(r.Context(), protocol.Version, "server", force)
+	info, err := updater.CheckOriginForPlatform(r.Context(), protocol.Version, "server", runtime.GOOS, runtime.GOARCH, force)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+// handlePublicUpdateLatest serves cached latest release metadata for fleet clients
+// (desktop, CLI, Android, relay) so clients never hit GitHub REST API IP rate limits.
+func (s *Server) handlePublicUpdateLatest(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	component := strings.TrimSpace(q.Get("component"))
+	if component == "" {
+		component = "cli"
+	}
+	goos := strings.TrimSpace(q.Get("os"))
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	goarch := strings.TrimSpace(q.Get("arch"))
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+	current := strings.TrimSpace(q.Get("current"))
+	if current == "" {
+		current = protocol.Version
+	}
+	force := q.Get("force") == "1" || q.Get("force") == "true"
+	info, err := updater.CheckOriginForPlatform(r.Context(), current, component, goos, goarch, force)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return

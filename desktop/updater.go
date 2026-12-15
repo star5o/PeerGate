@@ -40,11 +40,11 @@ func isWindowsPortable() bool {
 	return !strings.Contains(low, `\program files`) && !strings.Contains(low, `\appdata\local\programs`)
 }
 
-func handleDesktopUpdateCheck(w http.ResponseWriter, r *http.Request) {
+func handleDesktopUpdateCheck(w http.ResponseWriter, r *http.Request, serverURL string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	comp := desktopComponent()
-	info, err := updater.Check(r.Context(), engine.Version, comp, force)
+	info, err := updater.CheckWithServer(r.Context(), serverURL, engine.Version, comp, force)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
@@ -60,7 +60,7 @@ func handleDesktopUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(info)
 }
 
-func handleDesktopUpdateApply(w http.ResponseWriter, r *http.Request, daemonURL string, quitFunc func()) {
+func handleDesktopUpdateApply(w http.ResponseWriter, r *http.Request, daemonURL, serverURL string, quitFunc func()) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if !desktopUpdateMu.TryLock() {
 		w.WriteHeader(http.StatusConflict)
@@ -73,7 +73,7 @@ func handleDesktopUpdateApply(w http.ResponseWriter, r *http.Request, daemonURL 
 	defer cancel()
 
 	comp := desktopComponent()
-	info, err := updater.Check(ctx, engine.Version, comp, true)
+	info, err := updater.CheckWithServer(ctx, serverURL, engine.Version, comp, true)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
@@ -162,8 +162,9 @@ func handleDesktopUpdateApply(w http.ResponseWriter, r *http.Request, daemonURL 
 			})
 			return
 		}
-		// Keep installer file until Inno Setup completes; launch silent upgrade.
-		cmd := exec.Command(dlPath, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS")
+		// Keep installer file until Inno Setup completes; silent upgrade stops running app/service,
+		// installs the new binaries, restores the Windows service if installed, and relaunches PeerGate GUI.
+		cmd := exec.Command(dlPath, "/SILENT", "/CLOSEAPPLICATIONS")
 		if err := cmd.Start(); err != nil {
 			_ = os.RemoveAll(tmpDir)
 			w.WriteHeader(http.StatusInternalServerError)

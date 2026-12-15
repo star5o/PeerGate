@@ -192,14 +192,25 @@ func (h *Hub) udpLoop(conn *net.UDPConn) {
 			h.handleUDPAuth(conn, addrPort, localDst, buf[protocol.FrameHeaderSize:n])
 		case protocol.TypeRelayKeepalive:
 			localDst := parseUDPPktInfoDst(oob[:oobn])
-			replyOOB := h.touchUDP(addrPort, localDst)
-			_ = writeUDP(conn, buf[:n], addrPort, replyOOB)
+			replyOOB, authed := h.touchUDP(addrPort, localDst)
+			if authed {
+				_ = writeUDP(conn, buf[:n], addrPort, replyOOB)
+			} else {
+				// Never echo keepalive to unauthenticated endpoints (e.g. after a relay restart),
+				// otherwise clients think UDP is alive and never re-send TypeRelayAuth.
+				// Send a 4-byte TypeRelayReauth hint (smaller than keepalive, zero amplification).
+				reauth := [protocol.FrameHeaderSize]byte{
+					protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayReauth, 0,
+				}
+				_ = writeUDP(conn, reauth[:], addrPort, replyOOB)
+			}
 		case protocol.TypeRelayData:
 			if n <= protocol.RelayDataHeader {
 				h.droppedPackets.Add(1)
 				continue
 			}
-			h.handleUDPData(conn, addrPort, buf[:n])
+			localDst := parseUDPPktInfoDst(oob[:oobn])
+			h.handleUDPData(conn, addrPort, localDst, buf[:n])
 		default:
 			h.droppedPackets.Add(1)
 		}
@@ -247,12 +258,13 @@ func (h *Hub) handleUDPAuth(conn *net.UDPConn, addrPort netip.AddrPort, localDst
 	_ = writeUDP(conn, resp[:], addrPort, replyOOB)
 }
 
-func (h *Hub) touchUDP(addrPort netip.AddrPort, localDst netip.Addr) []byte {
+func (h *Hub) touchUDP(addrPort netip.AddrPort, localDst netip.Addr) ([]byte, bool) {
 	nowNano := time.Now().UnixNano()
 	h.mu.RLock()
 	b, ok := h.udpToPeer[addrPort]
 	var replyOOB []byte
-	if ok && b != nil {
+	authed := ok && b != nil
+	if authed {
 		b.udpSeenUnix.Store(nowNano)
 		b.udpConfirmed.Store(true)
 		b.preferWS.Store(false)
@@ -262,13 +274,13 @@ func (h *Hub) touchUDP(addrPort netip.AddrPort, localDst netip.Addr) []byte {
 	if len(replyOOB) == 0 && localDst.IsValid() {
 		replyOOB = buildUDPPktInfoOOB(localDst)
 	}
-	return replyOOB
+	return replyOOB, authed
 }
 
 // handleUDPData forwards an incoming UDP relay data frame under a single RLock.
 // For UDP->UDP forwarding (the hot path), it rewrites the 32-byte pubkey header in-place
 // with zero heap allocations and zero payload copies.
-func (h *Hub) handleUDPData(conn *net.UDPConn, addrPort netip.AddrPort, frame []byte) {
+func (h *Hub) handleUDPData(conn *net.UDPConn, addrPort netip.AddrPort, localDst netip.Addr, frame []byte) {
 	nowNano := time.Now().UnixNano()
 	cutoff := nowNano - int64(35*time.Second)
 
@@ -280,6 +292,14 @@ func (h *Hub) handleUDPData(conn *net.UDPConn, addrPort netip.AddrPort, frame []
 	if src == nil {
 		h.mu.RUnlock()
 		h.droppedPackets.Add(1)
+		reauth := [protocol.FrameHeaderSize]byte{
+			protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayReauth, 0,
+		}
+		var replyOOB []byte
+		if localDst.IsValid() {
+			replyOOB = buildUDPPktInfoOOB(localDst)
+		}
+		_ = writeUDP(conn, reauth[:], addrPort, replyOOB)
 		return
 	}
 	src.udpSeenUnix.Store(nowNano)

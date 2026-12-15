@@ -78,6 +78,7 @@ data class StatusUI(
     val running: Boolean = false,
     val controlOnline: Boolean = false,
     val joined: Boolean = false,
+    val serverURL: String = "",
     val networkName: String = "",
     val networkCIDR: String = "",
     val nodeName: String = "",
@@ -131,7 +132,8 @@ fun PeerGateScreen() {
     var updateError by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
-        val info = withContext(Dispatchers.IO) { checkAndroidUpdate(ctx) }
+        val st = withContext(Dispatchers.IO) { readStatus(ctx) }
+        val info = withContext(Dispatchers.IO) { checkAndroidUpdate(ctx, st.serverURL) }
         if (info != null) updateInfo = info
     }
 
@@ -195,7 +197,7 @@ fun PeerGateScreen() {
                             scope.launch {
                                 val res = withContext(Dispatchers.IO) {
                                     try {
-                                        checkAndroidUpdate(ctx) to ""
+                                        checkAndroidUpdate(ctx, status.serverURL) to ""
                                     } catch (e: Exception) {
                                         null to (e.message ?: "检查更新失败")
                                     }
@@ -558,6 +560,7 @@ private fun readStatus(ctx: Context): StatusUI {
             running = o.optBoolean("running") || PeerGateVpnService.isVpnRunning,
             controlOnline = o.optBoolean("control_online"),
             joined = o.optBoolean("joined"),
+            serverURL = o.optString("server_url"),
             networkName = o.optString("network_name"),
             networkCIDR = o.optString("network_cidr"),
             nodeName = o.optString("node_name"),
@@ -609,39 +612,63 @@ private fun compareSemver(a: String, b: String): Int {
     return 0
 }
 
-private fun checkAndroidUpdate(ctx: Context): AndroidUpdateInfo? {
+private fun checkAndroidUpdate(ctx: Context, serverURL: String = ""): AndroidUpdateInfo? {
     val cur = appVersionName(ctx).removePrefix("v")
-    val conn = (URL("https://api.github.com/repos/star5o/PeerGate/releases/latest").openConnection() as HttpURLConnection).apply {
+    // 1. Prefer the joined control plane's cached update feed (zero GitHub API rate-limit).
+    val srv = serverURL.trim().trimEnd('/')
+    if (srv.startsWith("http://") || srv.startsWith("https://")) {
+        runCatching {
+            val ep = "$srv/api/v1/updates/latest?component=android&os=android&arch=arm64&current=$cur"
+            val c = (URL(ep).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", "PeerGate-Android/$cur")
+            }
+            try {
+                if (c.responseCode == 200) {
+                    val obj = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+                    val latest = obj.optString("latest_version").removePrefix("v").trim()
+                    if (latest.isNotBlank()) {
+                        return AndroidUpdateInfo(
+                            currentVersion = cur,
+                            latestVersion = latest,
+                            updateAvailable = compareSemver(cur, latest) < 0,
+                            releaseUrl = obj.optString("release_url"),
+                            releaseNotes = obj.optString("release_notes").trim(),
+                            apkUrl = obj.optString("asset_url"),
+                            checksumsUrl = obj.optString("checksums_url"),
+                        )
+                    }
+                }
+            } finally {
+                c.disconnect()
+            }
+        }
+    }
+
+    // 2. Fallback: GitHub web 302 /releases/latest redirect (never hits api.github.com 60/hr limit).
+    val conn = (URL("https://github.com/star5o/PeerGate/releases/latest").openConnection() as HttpURLConnection).apply {
         connectTimeout = 10_000
         readTimeout = 12_000
-        setRequestProperty("Accept", "application/vnd.github+json")
+        instanceFollowRedirects = false
         setRequestProperty("User-Agent", "PeerGate-Android/$cur")
     }
     try {
-        if (conn.responseCode != 200) return null
-        val body = conn.inputStream.bufferedReader().use { it.readText() }
-        val obj = JSONObject(body)
-        val latest = obj.optString("tag_name").removePrefix("v").trim()
-        val htmlUrl = obj.optString("html_url")
-        val notes = obj.optString("body").trim()
-        val assets = obj.optJSONArray("assets") ?: JSONArray()
-        var apkUrl = ""
-        var sumsUrl = ""
-        for (i in 0 until assets.length()) {
-            val a = assets.getJSONObject(i)
-            when (a.optString("name")) {
-                "PeerGate-android-release.apk" -> apkUrl = a.optString("browser_download_url")
-                "SHA256SUMS.txt" -> sumsUrl = a.optString("browser_download_url")
-            }
-        }
+        val code = conn.responseCode
+        val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+        if (code !in 300..399 || loc.isBlank()) return null
+        val tag = loc.trimEnd('/').substringAfterLast('/').trim()
+        if (tag.isBlank() || tag == "latest" || tag == "releases") return null
+        val latest = tag.removePrefix("v")
+        val baseDL = "https://github.com/star5o/PeerGate/releases/download/$tag"
         return AndroidUpdateInfo(
             currentVersion = cur,
             latestVersion = latest,
             updateAvailable = latest.isNotBlank() && compareSemver(cur, latest) < 0,
-            releaseUrl = htmlUrl,
-            releaseNotes = notes,
-            apkUrl = apkUrl,
-            checksumsUrl = sumsUrl,
+            releaseUrl = "https://github.com/star5o/PeerGate/releases/tag/$tag",
+            releaseNotes = "PeerGate $tag 现已发布（经 SHA-256 校验安装）。",
+            apkUrl = "$baseDL/PeerGate-android-release.apk",
+            checksumsUrl = "$baseDL/SHA256SUMS.txt",
         )
     } finally {
         conn.disconnect()

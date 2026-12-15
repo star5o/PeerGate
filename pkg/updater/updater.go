@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -54,14 +56,28 @@ type githubRelease struct {
 	} `json:"assets"`
 }
 
-type cacheEntry struct {
-	info      *UpdateInfo
+type originRelease struct {
+	TagName     string
+	HTMLURL     string
+	Body        string
+	PublishedAt string
+	Assets      map[string]originAsset
+}
+
+type originAsset struct {
+	URL  string
+	Size int64
+}
+
+type originCacheEntry struct {
+	rel       *originRelease
+	fetchedAt time.Time
 	expiresAt time.Time
 }
 
 var (
-	cacheMu sync.Mutex
-	cache   = map[string]cacheEntry{}
+	originCacheMu sync.Mutex
+	originCache   = map[string]originCacheEntry{}
 )
 
 // Repo returns the configured GitHub repository ("owner/repo") used for update checks.
@@ -158,38 +174,160 @@ func parseSemver(v string) ([3]int, string) {
 	return nums, pre
 }
 
-// Check queries GitHub Releases for the latest PeerGate release.
+// Check queries for the latest PeerGate release directly without hitting rate-limited GitHub REST APIs.
 func Check(ctx context.Context, currentVersion, component string, force bool) (*UpdateInfo, error) {
-	return CheckForPlatform(ctx, currentVersion, component, runtime.GOOS, runtime.GOARCH, force)
+	return CheckForPlatformWithServer(ctx, "", currentVersion, component, runtime.GOOS, runtime.GOARCH, force)
 }
 
-// CheckForPlatform queries GitHub Releases for a specific OS/arch target.
-func CheckForPlatform(ctx context.Context, currentVersion, component, goos, goarch string, force bool) (*UpdateInfo, error) {
-	apiURL := strings.TrimSpace(os.Getenv("PEERGATE_UPDATE_API"))
-	repo := Repo()
-	if apiURL == "" {
-		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
-	}
-	cacheKey := apiURL + "|" + component + "|" + goos + "|" + goarch + "|" + currentVersion
+// CheckWithServer prefers the joined PeerGate control plane's cached update feed (zero GitHub API rate-limit,
+// fast in restricted networks) and transparently falls back to GitHub's non-API 302 redirect probe.
+func CheckWithServer(ctx context.Context, serverURL, currentVersion, component string, force bool) (*UpdateInfo, error) {
+	return CheckForPlatformWithServer(ctx, serverURL, currentVersion, component, runtime.GOOS, runtime.GOARCH, force)
+}
 
-	if !force {
-		cacheMu.Lock()
-		ent, ok := cache[cacheKey]
-		cacheMu.Unlock()
-		if ok && time.Now().Before(ent.expiresAt) {
-			cp := *ent.info
-			return &cp, nil
+// CheckForPlatform queries for the latest PeerGate release for a specific OS/arch target.
+func CheckForPlatform(ctx context.Context, currentVersion, component, goos, goarch string, force bool) (*UpdateInfo, error) {
+	return CheckForPlatformWithServer(ctx, "", currentVersion, component, goos, goarch, force)
+}
+
+// CheckOriginForPlatform is intended for control-plane servers serving cached release metadata
+// to all fleet clients: it tries GitHub REST API (with optional GITHUB_TOKEN for release notes)
+// and falls back to GitHub's 302 /releases/latest redirect whenever API rate limits apply.
+func CheckOriginForPlatform(ctx context.Context, currentVersion, component, goos, goarch string, force bool) (*UpdateInfo, error) {
+	return checkOrigin(ctx, currentVersion, component, goos, goarch, force, true)
+}
+
+// CheckForPlatformWithServer resolves the latest release for a platform, preferring the control plane
+// update proxy when serverURL is supplied and falling back to rate-limit-free GitHub 302 redirect.
+func CheckForPlatformWithServer(ctx context.Context, serverURL, currentVersion, component, goos, goarch string, force bool) (*UpdateInfo, error) {
+	srv := strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	apiOverride := strings.TrimSpace(os.Getenv("PEERGATE_UPDATE_API"))
+	if srv != "" && apiOverride == "" {
+		if info, err := fetchFromControlPlane(ctx, srv, currentVersion, component, goos, goarch, force); err == nil && info != nil {
+			return info, nil
+		}
+	}
+	return checkOrigin(ctx, currentVersion, component, goos, goarch, force, apiOverride != "")
+}
+
+func fetchFromControlPlane(ctx context.Context, serverURL, currentVersion, component, goos, goarch string, force bool) (*UpdateInfo, error) {
+	q := url.Values{}
+	q.Set("component", component)
+	q.Set("os", goos)
+	q.Set("arch", goarch)
+	q.Set("current", currentVersion)
+	if force {
+		q.Set("force", "1")
+	}
+	endpoint := serverURL + "/api/v1/updates/latest?" + q.Encode()
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "PeerGate/"+strings.TrimPrefix(currentVersion, "v"))
+	client := &http.Client{Timeout: 6 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("control plane update HTTP %d", resp.StatusCode)
+	}
+	var info UpdateInfo
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(info.LatestVersion) == "" {
+		return nil, errors.New("empty control plane update version")
+	}
+	cur := strings.TrimPrefix(strings.TrimSpace(currentVersion), "v")
+	info.CurrentVersion = cur
+	info.UpdateAvailable = CompareVersions(cur, info.LatestVersion) < 0
+	info.InDocker = InDocker()
+	info.CanAutoApply = info.AssetURL != "" && !info.InDocker &&
+		(component == "desktop" || component == "cli" || component == "relay" || component == "server")
+	return &info, nil
+}
+
+func checkOrigin(ctx context.Context, currentVersion, component, goos, goarch string, force, preferAPI bool) (*UpdateInfo, error) {
+	apiOverride := strings.TrimSpace(os.Getenv("PEERGATE_UPDATE_API"))
+	repo := Repo()
+	originKey := apiOverride + "|" + repo
+
+	var rel *originRelease
+	originCacheMu.Lock()
+	ent, ok := originCache[originKey]
+	originCacheMu.Unlock()
+	if ok && time.Now().Before(ent.expiresAt) {
+		// Even on force=true, coalesce bursts within 30s so clients never hammer GitHub.
+		if !force || time.Since(ent.fetchedAt) < 30*time.Second {
+			rel = ent.rel
 		}
 	}
 
+	if rel == nil {
+		var err error
+		if apiOverride != "" {
+			rel, err = fetchOriginFromAPI(ctx, apiOverride, currentVersion)
+		} else {
+			if preferAPI || githubToken() != "" {
+				apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+				rel, err = fetchOriginFromAPI(ctx, apiURL, currentVersion)
+			}
+			if rel == nil {
+				// Rate-limit-free fallback: GitHub web 302 /releases/latest + SHA256SUMS.txt.
+				var redirErr error
+				rel, redirErr = fetchOriginFromRedirect(ctx, repo, currentVersion)
+				if redirErr == nil {
+					err = nil
+				} else if err == nil {
+					err = redirErr
+				}
+			}
+		}
+		if err != nil {
+			// Stale-while-error: if we have a cached release, prefer serving it over erroring out.
+			if ok && ent.rel != nil {
+				rel = ent.rel
+			} else {
+				return nil, err
+			}
+		} else if rel != nil {
+			originCacheMu.Lock()
+			originCache[originKey] = originCacheEntry{
+				rel:       rel,
+				fetchedAt: time.Now(),
+				expiresAt: time.Now().Add(cacheTTL),
+			}
+			originCacheMu.Unlock()
+		}
+	}
+
+	return buildUpdateInfo(rel, repo, currentVersion, component, goos, goarch), nil
+}
+
+func githubToken() string {
+	if v := strings.TrimSpace(os.Getenv("PEERGATE_GITHUB_TOKEN")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+}
+
+func fetchOriginFromAPI(ctx context.Context, apiURL, currentVersion string) (*originRelease, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "PeerGate/"+strings.TrimPrefix(currentVersion, "v"))
+	if tok := githubToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 
-	client := &http.Client{Timeout: 12 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("check update failed: %w", err)
@@ -200,11 +338,110 @@ func CheckForPlatform(ctx context.Context, currentVersion, component, goos, goar
 		return nil, fmt.Errorf("update API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	var rel githubRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&rel); err != nil {
+	var raw githubRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&raw); err != nil {
 		return nil, fmt.Errorf("decode release metadata: %w", err)
 	}
+	assets := make(map[string]originAsset, len(raw.Assets))
+	for _, a := range raw.Assets {
+		assets[a.Name] = originAsset{URL: a.BrowserDownloadURL, Size: a.Size}
+	}
+	return &originRelease{
+		TagName:     strings.TrimSpace(raw.TagName),
+		HTMLURL:     strings.TrimSpace(raw.HTMLURL),
+		Body:        strings.TrimSpace(raw.Body),
+		PublishedAt: strings.TrimSpace(raw.PublishedAt),
+		Assets:      assets,
+	}, nil
+}
 
+// fetchOriginFromRedirect resolves the latest release tag via GitHub's web 302 redirect
+// (https://github.com/<repo>/releases/latest -> /releases/tag/<tag>) and discovers
+// verified release assets from SHA256SUMS.txt without consuming api.github.com quota.
+func fetchOriginFromRedirect(ctx context.Context, repo, currentVersion string) (*originRelease, error) {
+	latestURL := fmt.Sprintf("https://github.com/%s/releases/latest", repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "PeerGate/"+strings.TrimPrefix(currentVersion, "v"))
+
+	client := &http.Client{
+		Timeout: 12 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("check update redirect failed: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
+		return nil, fmt.Errorf("unexpected release redirect HTTP %d", resp.StatusCode)
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		return nil, fmt.Errorf("parse release redirect URL: %w", err)
+	}
+	tag := strings.TrimSpace(path.Base(strings.TrimRight(u.Path, "/")))
+	if tag == "" || tag == "latest" || tag == "releases" || tag == "." || tag == "/" {
+		return nil, fmt.Errorf("cannot extract release tag from %q", loc)
+	}
+
+	releaseURL := fmt.Sprintf("https://github.com/%s/releases/tag/%s", repo, tag)
+	baseDL := fmt.Sprintf("https://github.com/%s/releases/download/%s", repo, tag)
+	sumsURL := baseDL + "/SHA256SUMS.txt"
+
+	assets := map[string]originAsset{}
+	if names, err := fetchChecksumsManifestNames(ctx, sumsURL); err == nil && len(names) > 0 {
+		assets["SHA256SUMS.txt"] = originAsset{URL: sumsURL}
+		for _, name := range names {
+			assets[name] = originAsset{URL: baseDL + "/" + name}
+		}
+	}
+
+	return &originRelease{
+		TagName: tag,
+		HTMLURL: releaseURL,
+		Body:    fmt.Sprintf("PeerGate %s 现已发布（经 GitHub Release 直链校验，点击更新将自动完成 SHA-256 校验与安装）。", tag),
+		Assets:  assets,
+	}, nil
+}
+
+func fetchChecksumsManifestNames(ctx context.Context, checksumsURL string) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumsURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "PeerGate-Updater")
+	client := &http.Client{Timeout: 12 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var names []string
+	sc := bufio.NewScanner(io.LimitReader(resp.Body, 256<<10))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) >= 2 {
+			name := strings.TrimPrefix(fields[1], "*")
+			if name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	return names, nil
+}
+
+func buildUpdateInfo(rel *originRelease, repo, currentVersion, component, goos, goarch string) *UpdateInfo {
 	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
 	cur := strings.TrimPrefix(strings.TrimSpace(currentVersion), "v")
 	wantAsset := AssetNameFor(component, goos, goarch)
@@ -223,26 +460,20 @@ func CheckForPlatform(ctx context.Context, currentVersion, component, goos, goar
 		info.ReleaseURL = fmt.Sprintf("https://github.com/%s/releases/latest", repo)
 	}
 
-	for _, a := range rel.Assets {
-		if a.Name == "SHA256SUMS.txt" {
-			info.ChecksumsURL = a.BrowserDownloadURL
-		}
-		if wantAsset != "" && a.Name == wantAsset {
-			info.AssetName = a.Name
-			info.AssetURL = a.BrowserDownloadURL
+	if sums, ok := rel.Assets["SHA256SUMS.txt"]; ok {
+		info.ChecksumsURL = sums.URL
+	}
+	if wantAsset != "" {
+		if a, ok := rel.Assets[wantAsset]; ok {
+			info.AssetName = wantAsset
+			info.AssetURL = a.URL
 			info.AssetSize = a.Size
 		}
 	}
 
 	info.CanAutoApply = info.AssetURL != "" && !info.InDocker &&
 		(component == "desktop" || component == "cli" || component == "relay" || component == "server")
-
-	cacheMu.Lock()
-	cache[cacheKey] = cacheEntry{info: info, expiresAt: time.Now().Add(cacheTTL)}
-	cacheMu.Unlock()
-
-	cp := *info
-	return &cp, nil
+	return info
 }
 
 // DownloadVerified downloads info.AssetURL to destPath and verifies its SHA-256 digest
