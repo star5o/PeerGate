@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,12 +51,13 @@ type wsClient struct {
 type peerBinding struct {
 	pubKey       [32]byte
 	nodeID       string
-	udpAddr      *net.UDPAddr
-	udpSeen      time.Time
-	udpConfirmed bool // true ONLY after 2-way UDP is proven (client sent keepalive/data after receiving AuthOK)
-	preferWS     bool // true when peer actively sends data over WSS (prevents asymmetric UDP blackhole)
+	udpAddrPort  netip.AddrPort
+	udpOOB       []byte       // precomputed IP_PKTINFO cmsg for sticky reply source IP on multi-homed Linux hosts
+	udpSeenUnix  atomic.Int64 // UnixNano
+	udpConfirmed atomic.Bool  // true ONLY after 2-way UDP is proven (client sent keepalive/data after receiving AuthOK)
+	preferWS     atomic.Bool  // true when peer actively sends data over WSS (prevents asymmetric UDP blackhole)
 	wsClient     *wsClient
-	wsSeen       time.Time
+	wsSeenUnix   atomic.Int64 // UnixNano
 }
 
 // Hub is a stateless L4 WireGuard packet relay supporting both UDP and WebSocket (WSS)
@@ -65,7 +67,7 @@ type Hub struct {
 
 	mu         sync.RWMutex
 	peers      map[[32]byte]*peerBinding
-	udpToPub   map[string][32]byte
+	udpToPeer  map[netip.AddrPort]*peerBinding
 	udpConn    *net.UDPConn
 	certSHA256 string
 
@@ -79,9 +81,9 @@ type Hub struct {
 // NewHub creates a new stateless PeerGate relay hub validated by shared secret.
 func NewHub(secret string) *Hub {
 	return &Hub{
-		secret:   secret,
-		peers:    make(map[[32]byte]*peerBinding),
-		udpToPub: make(map[string][32]byte),
+		secret:    secret,
+		peers:     make(map[[32]byte]*peerBinding),
+		udpToPeer: make(map[netip.AddrPort]*peerBinding),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  65536,
 			WriteBufferSize: 65536,
@@ -101,10 +103,10 @@ func (h *Hub) SetCertFingerprint(fp string) {
 func (h *Hub) Stats() Stats {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	now := time.Now()
+	cutoff := time.Now().Add(-2 * time.Minute).UnixNano()
 	var active, udpCnt, wsCnt int
 	for _, b := range h.peers {
-		hasUDP := b.udpAddr != nil && b.udpConfirmed && now.Sub(b.udpSeen) < 2*time.Minute
+		hasUDP := b.udpAddrPort.IsValid() && b.udpConfirmed.Load() && b.udpSeenUnix.Load() > cutoff
 		hasWS := b.wsClient != nil && !b.wsClient.closed.Load()
 		if hasUDP {
 			udpCnt++
@@ -130,16 +132,23 @@ func (h *Hub) Stats() Stats {
 
 // ServeUDP binds and serves the UDP relay loop until ctx is canceled.
 func (h *Hub) ServeUDP(ctx context.Context, listenAddr string) (string, error) {
-	udpAddr, err := net.ResolveUDPAddr("udp", listenAddr)
+	network := "udp4"
+	if host, _, err := net.SplitHostPort(listenAddr); err == nil && host != "" {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			network = "udp"
+		}
+	}
+	udpAddr, err := net.ResolveUDPAddr(network, listenAddr)
 	if err != nil {
 		return "", err
 	}
-	conn, err := net.ListenUDP("udp", udpAddr)
+	conn, err := net.ListenUDP(network, udpAddr)
 	if err != nil {
 		return "", err
 	}
 	_ = conn.SetReadBuffer(4 * 1024 * 1024)
 	_ = conn.SetWriteBuffer(4 * 1024 * 1024)
+	enableUDPPktInfo(conn)
 
 	h.mu.Lock()
 	h.udpConn = conn
@@ -154,10 +163,20 @@ func (h *Hub) ServeUDP(ctx context.Context, listenAddr string) (string, error) {
 	return conn.LocalAddr().String(), nil
 }
 
+func writeUDP(conn *net.UDPConn, payload []byte, dst netip.AddrPort, oob []byte) error {
+	if len(oob) > 0 {
+		_, _, err := conn.WriteMsgUDPAddrPort(payload, oob, dst)
+		return err
+	}
+	_, err := conn.WriteToUDPAddrPort(payload, dst)
+	return err
+}
+
 func (h *Hub) udpLoop(conn *net.UDPConn) {
 	buf := make([]byte, 65535)
+	oob := make([]byte, 128)
 	for {
-		n, addr, err := conn.ReadFromUDP(buf)
+		n, oobn, _, addrPort, err := conn.ReadMsgUDPAddrPort(buf, oob)
 		if err != nil {
 			return
 		}
@@ -165,26 +184,29 @@ func (h *Hub) udpLoop(conn *net.UDPConn) {
 			h.droppedPackets.Add(1)
 			continue
 		}
+		addrPort = netip.AddrPortFrom(addrPort.Addr().Unmap(), addrPort.Port())
 		pktType := buf[2]
 		switch pktType {
 		case protocol.TypeRelayAuth:
-			h.handleUDPAuth(conn, addr, buf[protocol.FrameHeaderSize:n])
+			localDst := parseUDPPktInfoDst(oob[:oobn])
+			h.handleUDPAuth(conn, addrPort, localDst, buf[protocol.FrameHeaderSize:n])
 		case protocol.TypeRelayKeepalive:
-			h.touchUDP(addr)
-			_, _ = conn.WriteToUDP(buf[:n], addr)
+			localDst := parseUDPPktInfoDst(oob[:oobn])
+			replyOOB := h.touchUDP(addrPort, localDst)
+			_ = writeUDP(conn, buf[:n], addrPort, replyOOB)
 		case protocol.TypeRelayData:
 			if n <= protocol.RelayDataHeader {
 				h.droppedPackets.Add(1)
 				continue
 			}
-			h.handleUDPData(addr, buf[:n])
+			h.handleUDPData(conn, addrPort, buf[:n])
 		default:
 			h.droppedPackets.Add(1)
 		}
 	}
 }
 
-func (h *Hub) handleUDPAuth(conn *net.UDPConn, addr *net.UDPAddr, payload []byte) {
+func (h *Hub) handleUDPAuth(conn *net.UDPConn, addrPort netip.AddrPort, localDst netip.Addr, payload []byte) {
 	var ticket protocol.RelayTicket
 	if err := json.Unmarshal(payload, &ticket); err != nil {
 		h.droppedPackets.Add(1)
@@ -199,61 +221,116 @@ func (h *Hub) handleUDPAuth(conn *net.UDPConn, addr *net.UDPAddr, payload []byte
 		return
 	}
 
+	replyOOB := buildUDPPktInfoOOB(localDst)
+	nowNano := time.Now().UnixNano()
+
 	h.mu.Lock()
 	b, ok := h.peers[pub]
 	if !ok {
 		b = &peerBinding{pubKey: pub}
 		h.peers[pub] = b
 	}
-	if b.udpAddr != nil && b.udpAddr.String() != addr.String() {
-		delete(h.udpToPub, b.udpAddr.String())
+	if b.udpAddrPort.IsValid() && b.udpAddrPort != addrPort {
+		delete(h.udpToPeer, b.udpAddrPort)
+		b.udpConfirmed.Store(false)
 	}
 	b.nodeID = ticket.NodeID
-	addrCopy := *addr
-	if b.udpAddr == nil || b.udpAddr.String() != addrCopy.String() {
-		b.udpConfirmed = false
-	}
-	b.udpAddr = &addrCopy
-	b.udpSeen = time.Now()
-	h.udpToPub[addr.String()] = pub
+	b.udpAddrPort = addrPort
+	b.udpOOB = replyOOB
+	b.udpSeenUnix.Store(nowNano)
+	h.udpToPeer[addrPort] = b
 	h.mu.Unlock()
 
-	resp := make([]byte, protocol.FrameHeaderSize+2)
-	resp[0], resp[1], resp[2], resp[3] = protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayAuthOK, 0
-	copy(resp[4:], []byte("ok"))
-	_, _ = conn.WriteToUDP(resp, addr)
+	resp := [protocol.FrameHeaderSize + 2]byte{
+		protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayAuthOK, 0, 'o', 'k',
+	}
+	_ = writeUDP(conn, resp[:], addrPort, replyOOB)
 }
 
-func (h *Hub) touchUDP(addr *net.UDPAddr) {
-	h.mu.Lock()
-	if pub, ok := h.udpToPub[addr.String()]; ok {
-		if b, exists := h.peers[pub]; exists {
-			b.udpSeen = time.Now()
-			b.udpConfirmed = true
-			b.preferWS = false
-		}
+func (h *Hub) touchUDP(addrPort netip.AddrPort, localDst netip.Addr) []byte {
+	nowNano := time.Now().UnixNano()
+	h.mu.RLock()
+	b, ok := h.udpToPeer[addrPort]
+	var replyOOB []byte
+	if ok && b != nil {
+		b.udpSeenUnix.Store(nowNano)
+		b.udpConfirmed.Store(true)
+		b.preferWS.Store(false)
+		replyOOB = b.udpOOB
 	}
-	h.mu.Unlock()
+	h.mu.RUnlock()
+	if len(replyOOB) == 0 && localDst.IsValid() {
+		replyOOB = buildUDPPktInfoOOB(localDst)
+	}
+	return replyOOB
 }
 
-func (h *Hub) handleUDPData(addr *net.UDPAddr, frame []byte) {
-	h.mu.Lock()
-	srcPub, ok := h.udpToPub[addr.String()]
-	if ok {
-		if b, exists := h.peers[srcPub]; exists {
-			b.udpSeen = time.Now()
-			b.udpConfirmed = true
-			b.preferWS = false
-		}
-	}
-	h.mu.Unlock()
-	if !ok {
+// handleUDPData forwards an incoming UDP relay data frame under a single RLock.
+// For UDP->UDP forwarding (the hot path), it rewrites the 32-byte pubkey header in-place
+// with zero heap allocations and zero payload copies.
+func (h *Hub) handleUDPData(conn *net.UDPConn, addrPort netip.AddrPort, frame []byte) {
+	nowNano := time.Now().UnixNano()
+	cutoff := nowNano - int64(35*time.Second)
+
+	var dstPub [32]byte
+	copy(dstPub[:], frame[4:36])
+
+	h.mu.RLock()
+	src := h.udpToPeer[addrPort]
+	if src == nil {
+		h.mu.RUnlock()
 		h.droppedPackets.Add(1)
 		return
 	}
-	var dstPub [32]byte
-	copy(dstPub[:], frame[4:36])
-	h.forwardFrame(srcPub, dstPub, frame[36:])
+	src.udpSeenUnix.Store(nowNano)
+	if !src.udpConfirmed.Load() {
+		src.udpConfirmed.Store(true)
+	}
+	if src.preferWS.Load() {
+		src.preferWS.Store(false)
+	}
+	srcPub := src.pubKey
+
+	dst := h.peers[dstPub]
+	var dstAddrPort netip.AddrPort
+	var dstOOB []byte
+	var dstWS *wsClient
+	if dst != nil {
+		wsAlive := dst.wsClient != nil && !dst.wsClient.closed.Load()
+		udpAlive := dst.udpAddrPort.IsValid() && dst.udpConfirmed.Load() && dst.udpSeenUnix.Load() > cutoff && conn != nil
+		if udpAlive && (!dst.preferWS.Load() || !wsAlive) {
+			dstAddrPort = dst.udpAddrPort
+			dstOOB = dst.udpOOB
+		} else if wsAlive {
+			dstWS = dst.wsClient
+		}
+	}
+	h.mu.RUnlock()
+
+	payloadLen := uint64(len(frame) - protocol.RelayDataHeader)
+	if dstAddrPort.IsValid() {
+		// In-place header stamp: replace dstPub with authenticated srcPub (zero alloc, zero copy!).
+		copy(frame[4:36], srcPub[:])
+		if err := writeUDP(conn, frame, dstAddrPort, dstOOB); err != nil {
+			h.droppedPackets.Add(1)
+			return
+		}
+		h.relayedPackets.Add(1)
+		h.relayedBytes.Add(payloadLen)
+		return
+	}
+	if dstWS != nil {
+		out := protocol.BuildRelayDataFrame(srcPub, frame[protocol.RelayDataHeader:])
+		select {
+		case dstWS.sendCh <- out:
+			h.relayedPackets.Add(1)
+			h.relayedBytes.Add(payloadLen)
+		default:
+			h.droppedPackets.Add(1)
+		}
+		return
+	}
+	h.droppedPackets.Add(1)
 }
 
 // ServeWS handles a WebSocket relay connection (/ws/relay).
@@ -288,7 +365,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	client := &wsClient{
 		pubKey: pub,
 		conn:   conn,
-		sendCh: make(chan []byte, 512),
+		sendCh: make(chan []byte, 2048),
 	}
 
 	h.mu.Lock()
@@ -300,8 +377,9 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	oldWS := b.wsClient
 	b.nodeID = ticket.NodeID
 	b.wsClient = client
-	b.wsSeen = time.Now()
+	b.wsSeenUnix.Store(time.Now().UnixNano())
 	h.mu.Unlock()
+	selfBinding := b
 
 	if oldWS != nil && oldWS != client {
 		oldWS.close()
@@ -344,15 +422,13 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 				h.droppedPackets.Add(1)
 				continue
 			}
-			h.mu.Lock()
-			if b, exists := h.peers[pub]; exists {
-				b.wsSeen = time.Now()
-				b.preferWS = true
+			selfBinding.wsSeenUnix.Store(time.Now().UnixNano())
+			if !selfBinding.preferWS.Load() {
+				selfBinding.preferWS.Store(true)
 			}
-			h.mu.Unlock()
 			var dstPub [32]byte
 			copy(dstPub[:], frame[4:36])
-			h.forwardFrame(pub, dstPub, frame[36:])
+			h.forwardFrame(pub, dstPub, frame)
 		}
 	}
 
@@ -373,48 +449,52 @@ func (c *wsClient) close() {
 	}
 }
 
-func (h *Hub) forwardFrame(srcPub, dstPub [32]byte, wgPayload []byte) {
+func (h *Hub) forwardFrame(srcPub, dstPub [32]byte, frame []byte) {
+	cutoff := time.Now().Add(-35 * time.Second).UnixNano()
+
 	h.mu.RLock()
 	dst, ok := h.peers[dstPub]
 	var udpConn *net.UDPConn
-	var dstUDP *net.UDPAddr
+	var dstAddrPort netip.AddrPort
+	var dstOOB []byte
 	var dstWS *wsClient
 	if ok {
 		udpConn = h.udpConn
 		wsAlive := dst.wsClient != nil && !dst.wsClient.closed.Load()
-		udpAlive := dst.udpAddr != nil && dst.udpConfirmed && time.Since(dst.udpSeen) < 35*time.Second && udpConn != nil
+		udpAlive := dst.udpAddrPort.IsValid() && dst.udpConfirmed.Load() && dst.udpSeenUnix.Load() > cutoff && udpConn != nil
 		// Prefer confirmed bidirectional UDP unless peer actively sent data over WSS (avoids asymmetric UDP blackhole).
-		if udpAlive && (!dst.preferWS || !wsAlive) {
-			cp := *dst.udpAddr
-			dstUDP = &cp
+		if udpAlive && (!dst.preferWS.Load() || !wsAlive) {
+			dstAddrPort = dst.udpAddrPort
+			dstOOB = dst.udpOOB
 		} else if wsAlive {
 			dstWS = dst.wsClient
 		}
 	}
 	h.mu.RUnlock()
 
-	if dstUDP == nil && dstWS == nil {
+	if !dstAddrPort.IsValid() && dstWS == nil {
 		h.droppedPackets.Add(1)
 		return
 	}
 
-	// Build outgoing frame with authenticated srcPub stamped in header[4:36].
-	out := protocol.BuildRelayDataFrame(srcPub, wgPayload)
-	if dstUDP != nil {
-		if _, err := udpConn.WriteToUDP(out, dstUDP); err != nil {
+	// WS ReadMessage already owns frame; stamp authenticated srcPub in-place.
+	copy(frame[4:36], srcPub[:])
+	payloadLen := uint64(len(frame) - protocol.RelayDataHeader)
+	if dstAddrPort.IsValid() {
+		if err := writeUDP(udpConn, frame, dstAddrPort, dstOOB); err != nil {
 			h.droppedPackets.Add(1)
 			return
 		}
 	} else {
 		select {
-		case dstWS.sendCh <- out:
+		case dstWS.sendCh <- frame:
 		default:
 			h.droppedPackets.Add(1)
 			return
 		}
 	}
 	h.relayedPackets.Add(1)
-	h.relayedBytes.Add(uint64(len(wgPayload)))
+	h.relayedBytes.Add(payloadLen)
 }
 
 // LoadOrCreateSelfSignedCert loads an existing TLS keypair or generates a fresh ECDSA P-256

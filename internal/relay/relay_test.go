@@ -129,3 +129,90 @@ func TestAsymmetricOneWayUDPFallsBackToWSS(t *testing.T) {
 		t.Fatalf("reply mismatch: got %q want %q", string(buf[protocol.RelayDataHeader:n]), string(replyPayload))
 	}
 }
+
+func TestUDPToUDPInPlaceForwarding(t *testing.T) {
+	const secret = "test-relay-secret-udp2udp"
+	hub := NewHub(secret)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	udpAddrStr, err := hub.ServeUDP(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ServeUDP: %v", err)
+	}
+
+	kpA, _ := protocol.GenerateKeyPair()
+	kpB, _ := protocol.GenerateKeyPair()
+	pubA, _ := protocol.DecodePubKey(kpA.PublicKey)
+	pubB, _ := protocol.DecodePubKey(kpB.PublicKey)
+
+	authPeer := func(nodeID, pubKey string) net.Conn {
+		t.Helper()
+		c, err := net.Dial("udp4", udpAddrStr)
+		if err != nil {
+			t.Fatalf("dial %s: %v", nodeID, err)
+		}
+		tk := protocol.RelayTicket{
+			NodeID:    nodeID,
+			PubKey:    pubKey,
+			NetworkID: "net-default",
+			ExpiresAt: time.Now().Add(time.Hour).Unix(),
+		}
+		tk.Sign(secret)
+		payload, _ := json.Marshal(tk)
+		frame := make([]byte, protocol.FrameHeaderSize+len(payload))
+		frame[0], frame[1], frame[2], frame[3] = protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayAuth, 0
+		copy(frame[4:], payload)
+		if _, err := c.Write(frame); err != nil {
+			t.Fatalf("write auth %s: %v", nodeID, err)
+		}
+		buf := make([]byte, 2048)
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := c.Read(buf)
+		if err != nil || n < 4 || buf[2] != protocol.TypeRelayAuthOK {
+			t.Fatalf("%s expected AuthOK, got err=%v", nodeID, err)
+		}
+		if _, err := c.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano())); err != nil {
+			t.Fatalf("write keepalive %s: %v", nodeID, err)
+		}
+		n, err = c.Read(buf)
+		if err != nil || n < 4 || buf[2] != protocol.TypeRelayKeepalive {
+			t.Fatalf("%s expected Keepalive echo, got err=%v", nodeID, err)
+		}
+		return c
+	}
+
+	cA := authPeer("node-a", kpA.PublicKey)
+	defer cA.Close()
+	cB := authPeer("node-b", kpB.PublicKey)
+	defer cB.Close()
+
+	// Send 1360-byte payload A -> B and verify srcPub is stamped cleanly in header[4:36].
+	payload := make([]byte, 1360)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	if _, err := cA.Write(protocol.BuildRelayDataFrame(pubB, payload)); err != nil {
+		t.Fatalf("send A->B: %v", err)
+	}
+	buf := make([]byte, 2048)
+	_ = cB.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := cB.Read(buf)
+	if err != nil {
+		t.Fatalf("recv B: %v", err)
+	}
+	if n != protocol.RelayDataHeader+len(payload) || buf[2] != protocol.TypeRelayData {
+		t.Fatalf("unexpected frame len=%d type=%x", n, buf[2])
+	}
+	var gotSrc [32]byte
+	copy(gotSrc[:], buf[4:36])
+	if gotSrc != pubA {
+		t.Fatalf("header srcPub mismatch")
+	}
+	for i := range payload {
+		if buf[protocol.RelayDataHeader+i] != payload[i] {
+			t.Fatalf("payload byte %d mismatch", i)
+		}
+	}
+}

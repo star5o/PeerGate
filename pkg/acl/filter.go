@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/star5o/peergate/pkg/protocol"
@@ -91,21 +92,56 @@ type connKey struct {
 }
 
 type trackedFlow struct {
-	key       connKey
-	srcNodeID string
-	srcName   string
-	dstNodeID string
-	dstName   string
-	action    string // allowed | blocked
-	ruleName  string
-	pathType  string
-	bytesTx   uint64 // initiator -> target
-	bytesRx   uint64 // target -> initiator
-	packets   uint64
-	startedAt time.Time
-	lastSeen  time.Time
-	active    bool
-	outbound  bool // initiated by local node
+	key          connKey
+	srcNodeID    string
+	srcName      string
+	dstNodeID    string
+	dstName      string
+	action       string // allowed | blocked
+	ruleName     string
+	pathTypeAtom atomic.Value // stores string
+	bytesTx      atomic.Uint64 // initiator -> target
+	bytesRx      atomic.Uint64 // target -> initiator
+	packets      atomic.Uint64
+	startedAt    time.Time
+	lastSeenUnix atomic.Int64 // UnixNano
+	active       bool
+	outbound     bool // initiated by local node
+}
+
+func newTrackedFlow(key connKey, srcNodeID, srcName, dstNodeID, dstName, action, ruleName, pathType string, bytesTx uint64, now time.Time, active, outbound bool) *trackedFlow {
+	fl := &trackedFlow{
+		key:       key,
+		srcNodeID: srcNodeID,
+		srcName:   srcName,
+		dstNodeID: dstNodeID,
+		dstName:   dstName,
+		action:    action,
+		ruleName:  ruleName,
+		startedAt: now,
+		active:    active,
+		outbound:  outbound,
+	}
+	fl.pathTypeAtom.Store(pathType)
+	fl.bytesTx.Store(bytesTx)
+	fl.packets.Store(1)
+	fl.lastSeenUnix.Store(now.UnixNano())
+	return fl
+}
+
+func (fl *trackedFlow) getPath() string {
+	if v := fl.pathTypeAtom.Load(); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func (fl *trackedFlow) setPath(pt string) {
+	if pt != "" && pt != fl.getPath() {
+		fl.pathTypeAtom.Store(pt)
+	}
 }
 
 type compiledEntry struct {
@@ -211,7 +247,7 @@ func (e *Engine) UpdatePolicy(localNodeID, localName, localIPStr, defaultAction 
 		allowed, ruleName := e.evalLocked(k.srcIP, k.dstIP, k.proto, k.dstPort)
 		if !allowed {
 			fl.active = false
-			fl.lastSeen = now
+			fl.lastSeenUnix.Store(now.UnixNano())
 			e.appendClosedLocked(e.toEventLocked(fl))
 			delete(e.inboundFlows, k)
 			killed++
@@ -228,12 +264,12 @@ func (e *Engine) CheckInbound(pkt []byte, pathType string) (bool, string) {
 	if !ok {
 		return false, "non-ipv4"
 	}
+	return e.CheckInboundMeta(meta, pathType)
+}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	now := e.nowFn()
-
-	// 1. Check if this packet is a stateful return packet for an outbound connection initiated locally.
+// CheckInboundMeta validates a pre-parsed IPv4 packet arriving from WireGuard.
+// Steady-state packets on established flows execute under RLock with atomic counters (zero write lock).
+func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, string) {
 	revKey := connKey{
 		srcIP:   meta.DstIP,
 		dstIP:   meta.SrcIP,
@@ -241,14 +277,51 @@ func (e *Engine) CheckInbound(pkt []byte, pathType string) (bool, string) {
 		srcPort: meta.DstPort,
 		dstPort: meta.SrcPort,
 	}
-	if outFl, exists := e.outboundFlows[revKey]; exists {
-		outFl.bytesRx += uint64(meta.Length)
-		outFl.packets++
-		outFl.lastSeen = now
-		if pathType != "" {
-			outFl.pathType = pathType
+	key := connKey{
+		srcIP:   meta.SrcIP,
+		dstIP:   meta.DstIP,
+		proto:   meta.Protocol,
+		srcPort: meta.SrcPort,
+		dstPort: meta.DstPort,
+	}
+	isRST := meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagRST != 0)
+
+	// Fast path: established flow under RLock only.
+	if !isRST {
+		e.mu.RLock()
+		if outFl, exists := e.outboundFlows[revKey]; exists {
+			outFl.bytesRx.Add(uint64(meta.Length))
+			outFl.packets.Add(1)
+			outFl.lastSeenUnix.Store(e.nowFn().UnixNano())
+			outFl.setPath(pathType)
+			e.mu.RUnlock()
+			return true, "established-outbound"
 		}
-		if meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagRST != 0) {
+		if inFl, exists := e.inboundFlows[key]; exists {
+			inFl.bytesTx.Add(uint64(meta.Length))
+			inFl.packets.Add(1)
+			inFl.lastSeenUnix.Store(e.nowFn().UnixNano())
+			inFl.setPath(pathType)
+			ruleName := inFl.ruleName
+			e.mu.RUnlock()
+			return true, ruleName
+		}
+		e.mu.RUnlock()
+	}
+
+	// Slow path: new flow, TCP RST eviction, or blocked attempt.
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.nowFn()
+	nowNano := now.UnixNano()
+
+	// 1. Check if this packet is a stateful return packet for an outbound connection initiated locally.
+	if outFl, exists := e.outboundFlows[revKey]; exists {
+		outFl.bytesRx.Add(uint64(meta.Length))
+		outFl.packets.Add(1)
+		outFl.lastSeenUnix.Store(nowNano)
+		outFl.setPath(pathType)
+		if isRST {
 			outFl.active = false
 			e.appendClosedLocked(e.toEventLocked(outFl))
 			delete(e.outboundFlows, revKey)
@@ -257,21 +330,12 @@ func (e *Engine) CheckInbound(pkt []byte, pathType string) (bool, string) {
 	}
 
 	// 2. Check existing permitted inbound stateful connection.
-	key := connKey{
-		srcIP:   meta.SrcIP,
-		dstIP:   meta.DstIP,
-		proto:   meta.Protocol,
-		srcPort: meta.SrcPort,
-		dstPort: meta.DstPort,
-	}
 	if inFl, exists := e.inboundFlows[key]; exists {
-		inFl.bytesTx += uint64(meta.Length)
-		inFl.packets++
-		inFl.lastSeen = now
-		if pathType != "" {
-			inFl.pathType = pathType
-		}
-		if meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagRST != 0) {
+		inFl.bytesTx.Add(uint64(meta.Length))
+		inFl.packets.Add(1)
+		inFl.lastSeenUnix.Store(nowNano)
+		inFl.setPath(pathType)
+		if isRST {
 			inFl.active = false
 			e.appendClosedLocked(e.toEventLocked(inFl))
 			delete(e.inboundFlows, key)
@@ -287,21 +351,7 @@ func (e *Engine) CheckInbound(pkt []byte, pathType string) (bool, string) {
 		dstName = fmt.Sprintf("%s -> %s", e.localName, meta.DstIP.String())
 	}
 	if allowed {
-		fl := &trackedFlow{
-			key:       key,
-			srcNodeID: srcMeta.NodeID,
-			srcName:   srcMeta.Name,
-			dstNodeID: e.localNodeID,
-			dstName:   dstName,
-			action:    "allowed",
-			ruleName:  ruleName,
-			pathType:  pathType,
-			bytesTx:   uint64(meta.Length),
-			packets:   1,
-			startedAt: now,
-			lastSeen:  now,
-			active:    true,
-		}
+		fl := newTrackedFlow(key, srcMeta.NodeID, srcMeta.Name, e.localNodeID, dstName, "allowed", ruleName, pathType, uint64(meta.Length), now, true, false)
 		e.inboundFlows[key] = fl
 		return true, ruleName
 	}
@@ -315,30 +365,14 @@ func (e *Engine) CheckInbound(pkt []byte, pathType string) (bool, string) {
 		dstPort: meta.DstPort,
 	}
 	if bFl, exists := e.blockedEvents[blkKey]; exists {
-		bFl.bytesTx += uint64(meta.Length)
-		bFl.packets++
-		bFl.lastSeen = now
+		bFl.bytesTx.Add(uint64(meta.Length))
+		bFl.packets.Add(1)
+		bFl.lastSeenUnix.Store(nowNano)
 		bFl.ruleName = ruleName
-		if pathType != "" {
-			bFl.pathType = pathType
-		}
+		bFl.setPath(pathType)
 	} else {
 		if len(e.blockedEvents) < 1024 {
-			e.blockedEvents[blkKey] = &trackedFlow{
-				key:       blkKey,
-				srcNodeID: srcMeta.NodeID,
-				srcName:   srcMeta.Name,
-				dstNodeID: e.localNodeID,
-				dstName:   dstName,
-				action:    "blocked",
-				ruleName:  ruleName,
-				pathType:  pathType,
-				bytesTx:   uint64(meta.Length),
-				packets:   1,
-				startedAt: now,
-				lastSeen:  now,
-				active:    false,
-			}
+			e.blockedEvents[blkKey] = newTrackedFlow(blkKey, srcMeta.NodeID, srcMeta.Name, e.localNodeID, dstName, "blocked", ruleName, pathType, uint64(meta.Length), now, false, false)
 		}
 	}
 	return false, ruleName
@@ -350,11 +384,12 @@ func (e *Engine) TrackOutbound(pkt []byte, pathType string) {
 	if !ok {
 		return
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	now := e.nowFn()
+	e.TrackOutboundMeta(meta, pathType)
+}
 
-	// Check if this is a reply to an allowed inbound connection.
+// TrackOutboundMeta records a pre-parsed IPv4 packet leaving the local TUN interface toward WireGuard.
+// Steady-state packets on established flows execute under RLock with atomic counters (zero write lock).
+func (e *Engine) TrackOutboundMeta(meta PacketMeta, pathType string) {
 	revKey := connKey{
 		srcIP:   meta.DstIP,
 		dstIP:   meta.SrcIP,
@@ -362,17 +397,6 @@ func (e *Engine) TrackOutbound(pkt []byte, pathType string) {
 		srcPort: meta.DstPort,
 		dstPort: meta.SrcPort,
 	}
-	if inFl, exists := e.inboundFlows[revKey]; exists {
-		inFl.bytesRx += uint64(meta.Length)
-		inFl.packets++
-		inFl.lastSeen = now
-		if pathType != "" {
-			inFl.pathType = pathType
-		}
-		return
-	}
-
-	// Otherwise track as a locally-initiated outbound flow so return packets are permitted.
 	key := connKey{
 		srcIP:   meta.SrcIP,
 		dstIP:   meta.DstIP,
@@ -380,33 +404,50 @@ func (e *Engine) TrackOutbound(pkt []byte, pathType string) {
 		srcPort: meta.SrcPort,
 		dstPort: meta.DstPort,
 	}
+
+	// Fast path: established flow under RLock only.
+	e.mu.RLock()
+	if inFl, exists := e.inboundFlows[revKey]; exists {
+		inFl.bytesRx.Add(uint64(meta.Length))
+		inFl.packets.Add(1)
+		inFl.lastSeenUnix.Store(e.nowFn().UnixNano())
+		inFl.setPath(pathType)
+		e.mu.RUnlock()
+		return
+	}
 	if outFl, exists := e.outboundFlows[key]; exists {
-		outFl.bytesTx += uint64(meta.Length)
-		outFl.packets++
-		outFl.lastSeen = now
-		if pathType != "" {
-			outFl.pathType = pathType
-		}
+		outFl.bytesTx.Add(uint64(meta.Length))
+		outFl.packets.Add(1)
+		outFl.lastSeenUnix.Store(e.nowFn().UnixNano())
+		outFl.setPath(pathType)
+		e.mu.RUnlock()
+		return
+	}
+	e.mu.RUnlock()
+
+	// Slow path: new outbound flow.
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.nowFn()
+	nowNano := now.UnixNano()
+
+	if inFl, exists := e.inboundFlows[revKey]; exists {
+		inFl.bytesRx.Add(uint64(meta.Length))
+		inFl.packets.Add(1)
+		inFl.lastSeenUnix.Store(nowNano)
+		inFl.setPath(pathType)
+		return
+	}
+	if outFl, exists := e.outboundFlows[key]; exists {
+		outFl.bytesTx.Add(uint64(meta.Length))
+		outFl.packets.Add(1)
+		outFl.lastSeenUnix.Store(nowNano)
+		outFl.setPath(pathType)
 		return
 	}
 	if len(e.outboundFlows) < 4096 {
 		dstMeta := e.lookupPeerLocked(meta.DstIP)
-		e.outboundFlows[key] = &trackedFlow{
-			key:       key,
-			srcNodeID: e.localNodeID,
-			srcName:   e.localName,
-			dstNodeID: dstMeta.NodeID,
-			dstName:   dstMeta.Name,
-			action:    "allowed",
-			ruleName:  "outbound",
-			pathType:  pathType,
-			bytesTx:   uint64(meta.Length),
-			packets:   1,
-			startedAt: now,
-			lastSeen:  now,
-			active:    true,
-			outbound:  true,
-		}
+		e.outboundFlows[key] = newTrackedFlow(key, e.localNodeID, e.localName, dstMeta.NodeID, dstMeta.Name, "allowed", "outbound", pathType, uint64(meta.Length), now, true, true)
 	}
 }
 
@@ -414,16 +455,16 @@ func (e *Engine) TrackOutbound(pkt []byte, pathType string) {
 func (e *Engine) GC(idleTimeout time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	cutoff := e.nowFn().Add(-idleTimeout)
+	cutoffNano := e.nowFn().Add(-idleTimeout).UnixNano()
 	for k, fl := range e.inboundFlows {
-		if fl.lastSeen.Before(cutoff) {
+		if fl.lastSeenUnix.Load() < cutoffNano {
 			fl.active = false
 			e.appendClosedLocked(e.toEventLocked(fl))
 			delete(e.inboundFlows, k)
 		}
 	}
 	for k, fl := range e.outboundFlows {
-		if fl.lastSeen.Before(cutoff) {
+		if fl.lastSeenUnix.Load() < cutoffNano {
 			fl.active = false
 			e.appendClosedLocked(e.toEventLocked(fl))
 			delete(e.outboundFlows, k)
@@ -551,12 +592,12 @@ func (e *Engine) toEventLocked(fl *trackedFlow) protocol.FlowEvent {
 		DstPort:   fl.key.dstPort,
 		Action:    fl.action,
 		RuleName:  fl.ruleName,
-		PathType:  fl.pathType,
-		BytesTx:   fl.bytesTx,
-		BytesRx:   fl.bytesRx,
-		Packets:   fl.packets,
+		PathType:  fl.getPath(),
+		BytesTx:   fl.bytesTx.Load(),
+		BytesRx:   fl.bytesRx.Load(),
+		Packets:   fl.packets.Load(),
 		StartedAt: fl.startedAt.Unix(),
-		LastSeen:  fl.lastSeen.Unix(),
+		LastSeen:  fl.lastSeenUnix.Load() / int64(time.Second),
 		Active:    fl.active,
 	}
 }

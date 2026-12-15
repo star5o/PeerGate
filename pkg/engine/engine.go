@@ -34,7 +34,9 @@ import (
 var Version = protocol.Version
 
 const (
-	DefaultMTU = 1280
+	// DefaultMTU is 1360: fits without IPv4 fragmentation over both PPPoE/Ethernet
+	// PeerGate UDP relays (1360+96=1456 <= 1492) and nested 1420-MTU direct tunnels (1360+60=1420).
+	DefaultMTU = 1360
 )
 
 // PersistedState is stored locally with mode 0600 (never logged or returned with private key).

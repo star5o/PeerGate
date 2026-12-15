@@ -2,6 +2,7 @@ package transport
 
 import (
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -113,4 +114,85 @@ func TestCommonRelayIntersectionPreventsSplitBrain(t *testing.T) {
 		t.Fatalf("legacy peer expected local best node-jump-a, got rc=%v pt=%s", rc, pt)
 	}
 	b.mu.Unlock()
+}
+
+func BenchmarkBindSendUDPRelay(b *testing.B) {
+	kpLocal, _ := protocol.GenerateKeyPair()
+	kpPeer, _ := protocol.GenerateKeyPair()
+	localPub, _ := protocol.DecodePubKey(kpLocal.PublicKey)
+	peerPub, _ := protocol.DecodePubKey(kpPeer.PublicKey)
+
+	sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sink.Close()
+	go func() {
+		drain := make([]byte, 4096)
+		for {
+			if _, err := sink.Read(drain); err != nil {
+				return
+			}
+		}
+	}()
+
+	dialed, err := net.DialUDP("udp4", nil, sink.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer dialed.Close()
+
+	bind := NewBind(localPub, Options{DisableDirect: true})
+	if _, _, err := bind.Open(0); err != nil {
+		b.Fatal(err)
+	}
+	defer bind.Close()
+
+	bind.ApplyConfig(
+		[]protocol.PeerInfo{{NodeID: "p1", Name: "peer1", OverlayIP: "10.8.0.14", PubKey: kpPeer.PublicKey}},
+		[]protocol.RelayInfo{{ID: "r1", Name: "lan", Region: "lan", Priority: 20, Enabled: true}},
+		protocol.RelayTicket{},
+	)
+	bind.mu.Lock()
+	rc := bind.relays["r1"]
+	rc.mu.Lock()
+	rc.udpConn = dialed
+	rc.udpAuthed = true
+	rc.udpSeen = time.Now()
+	rc.mu.Unlock()
+	bind.mu.Unlock()
+
+	ep := &PeerEndpoint{pubKey: peerPub, hasPub: true}
+	pkt := make([]byte, 1360)
+	bufs := [][]byte{pkt}
+	// Warm up initial activePath update.
+	if err := bind.Send(bufs, ep); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := bind.Send(bufs, ep); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkBindPathForAddr(b *testing.B) {
+	kpLocal, _ := protocol.GenerateKeyPair()
+	kpPeer, _ := protocol.GenerateKeyPair()
+	localPub, _ := protocol.DecodePubKey(kpLocal.PublicKey)
+	bind := NewBind(localPub, Options{DisableDirect: true})
+	bind.ApplyConfig(
+		[]protocol.PeerInfo{{NodeID: "p1", Name: "peer1", OverlayIP: "10.8.0.14", PubKey: kpPeer.PublicKey}},
+		nil,
+		protocol.RelayTicket{},
+	)
+	ip := netip.MustParseAddr("10.8.0.14")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = bind.PathForAddr(ip)
+	}
 }

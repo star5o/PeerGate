@@ -84,3 +84,28 @@ func TestStatefulACLAndHotRevocation(t *testing.T) {
 		t.Fatalf("expected both allowed & blocked flow records, got %+v", flows)
 	}
 }
+
+func BenchmarkACLCheckInboundSteady(b *testing.B) {
+	eng := NewEngine()
+	peers := []protocol.PeerInfo{{NodeID: "n-cli", Name: "client-01", OverlayIP: "10.8.0.10"}}
+	rules := []protocol.CompiledRule{{
+		RuleID: "r1", RuleName: "allow-all", Action: "allow",
+		SrcNodeID: "n-cli", SrcName: "client-01", SrcIP: "10.8.0.10",
+		Protocols: []string{"all"}, PortRanges: []protocol.PortRange{{Start: 0, End: 65535}},
+	}}
+	eng.UpdatePolicy("n-srv", "srv-01", "10.8.0.14", "deny", rules, peers)
+	pkt := makeIPv4TCP("10.8.0.10", "10.8.0.14", 54321, 8899, tcpFlagACK)
+	meta, _ := ParseIPv4(pkt)
+	if ok, _ := eng.CheckInboundMeta(meta, protocol.PathLANRelay); !ok {
+		b.Fatal("expected allowed")
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ok, _ := eng.CheckInboundMeta(meta, protocol.PathLANRelay)
+		if !ok {
+			b.Fatal("unexpected deny")
+		}
+	}
+}

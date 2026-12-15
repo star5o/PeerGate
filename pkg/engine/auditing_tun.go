@@ -42,13 +42,15 @@ func (t *AuditingTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) 
 				continue
 			}
 			pkt := bufs[i][offset : offset+sz]
+			meta, ok := acl.ParseIPv4(pkt)
+			if !ok {
+				continue
+			}
 			var pathType string
 			if t.bind != nil {
-				if meta, ok := acl.ParseIPv4(pkt); ok {
-					pathType = t.bind.PathForIP(meta.DstIP.String())
-				}
+				pathType = t.bind.PathForAddr(meta.DstIP)
 			}
-			t.acl.TrackOutbound(pkt, pathType)
+			t.acl.TrackOutboundMeta(meta, pathType)
 		}
 	}
 	return n, err
@@ -60,21 +62,35 @@ func (t *AuditingTUN) Write(bufs [][]byte, offset int) (int, error) {
 		return t.inner.Write(bufs, offset)
 	}
 
-	allowedBufs := make([][]byte, 0, len(bufs))
-	for _, b := range bufs {
-		if offset >= len(b) {
-			continue
-		}
-		pkt := b[offset:]
-		var pathType string
-		if t.bind != nil {
-			if meta, ok := acl.ParseIPv4(pkt); ok {
-				pathType = t.bind.PathForIP(meta.SrcIP.String())
+	var allowedBufs [][]byte
+	for i, b := range bufs {
+		allowed := false
+		if offset < len(b) {
+			if meta, ok := acl.ParseIPv4(b[offset:]); ok {
+				var pathType string
+				if t.bind != nil {
+					pathType = t.bind.PathForAddr(meta.SrcIP)
+				}
+				allowed, _ = t.acl.CheckInboundMeta(meta, pathType)
 			}
 		}
-		if ok, _ := t.acl.CheckInbound(pkt, pathType); ok {
-			allowedBufs = append(allowedBufs, b)
+		if allowed {
+			if allowedBufs != nil {
+				allowedBufs = append(allowedBufs, b)
+			}
+		} else if allowedBufs == nil {
+			// Lazily allocate only when at least one packet in the batch is dropped.
+			allowedBufs = make([][]byte, i, len(bufs)-1)
+			copy(allowedBufs, bufs[:i])
 		}
+	}
+	if allowedBufs == nil {
+		// Fast path: every packet in bufs was allowed — pass bufs straight through with zero allocation.
+		_, err := t.inner.Write(bufs, offset)
+		if err != nil {
+			return 0, err
+		}
+		return len(bufs), nil
 	}
 	if len(allowedBufs) == 0 {
 		// All packets dropped by ACL; report success to wireguard-go so peer loop stays healthy.

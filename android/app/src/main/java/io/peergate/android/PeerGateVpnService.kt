@@ -106,7 +106,7 @@ class PeerGateVpnService : VpnService() {
 
             val builder = Builder()
                 .setSession("PeerGate")
-                .setMtu(1280)
+                .setMtu(1360)
                 .addAddress(overlayIP, prefixLen)
                 .addRoute(netAddr, prefixLen) // Strictly ONLY overlay CIDR + approved peer subnets; NO 0.0.0.0/0, NO DNS!
 
@@ -141,7 +141,7 @@ class PeerGateVpnService : VpnService() {
             val detachedFd = pfd.detachFd()
             tunPfd = null
 
-            client.startWithTUNFd(detachedFd.toLong(), 1280L)
+            client.startWithTUNFd(detachedFd.toLong(), 1360L)
             isVpnRunning = true
             registerNetworkWatcher()
 
