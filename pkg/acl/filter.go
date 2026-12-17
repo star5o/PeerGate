@@ -105,6 +105,7 @@ type trackedFlow struct {
 	packets      atomic.Uint64
 	startedAt    time.Time
 	lastSeenUnix atomic.Int64 // UnixNano
+	closing      atomic.Bool  // true once a TCP FIN has been observed
 	active       bool
 	outbound     bool // initiated by local node
 }
@@ -285,6 +286,7 @@ func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, strin
 		dstPort: meta.DstPort,
 	}
 	isRST := meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagRST != 0)
+	isFIN := meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagFIN != 0)
 
 	// Fast path: established flow under RLock only.
 	if !isRST {
@@ -294,6 +296,9 @@ func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, strin
 			outFl.packets.Add(1)
 			outFl.lastSeenUnix.Store(e.nowFn().UnixNano())
 			outFl.setPath(pathType)
+			if isFIN {
+				outFl.closing.Store(true)
+			}
 			e.mu.RUnlock()
 			return true, "established-outbound"
 		}
@@ -302,6 +307,9 @@ func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, strin
 			inFl.packets.Add(1)
 			inFl.lastSeenUnix.Store(e.nowFn().UnixNano())
 			inFl.setPath(pathType)
+			if isFIN {
+				inFl.closing.Store(true)
+			}
 			ruleName := inFl.ruleName
 			e.mu.RUnlock()
 			return true, ruleName
@@ -321,6 +329,9 @@ func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, strin
 		outFl.packets.Add(1)
 		outFl.lastSeenUnix.Store(nowNano)
 		outFl.setPath(pathType)
+		if isFIN {
+			outFl.closing.Store(true)
+		}
 		if isRST {
 			outFl.active = false
 			e.appendClosedLocked(e.toEventLocked(outFl))
@@ -335,6 +346,9 @@ func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, strin
 		inFl.packets.Add(1)
 		inFl.lastSeenUnix.Store(nowNano)
 		inFl.setPath(pathType)
+		if isFIN {
+			inFl.closing.Store(true)
+		}
 		if isRST {
 			inFl.active = false
 			e.appendClosedLocked(e.toEventLocked(inFl))
@@ -405,6 +419,8 @@ func (e *Engine) TrackOutboundMeta(meta PacketMeta, pathType string) {
 		dstPort: meta.DstPort,
 	}
 
+	isFIN := meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagFIN != 0)
+
 	// Fast path: established flow under RLock only.
 	e.mu.RLock()
 	if inFl, exists := e.inboundFlows[revKey]; exists {
@@ -412,6 +428,9 @@ func (e *Engine) TrackOutboundMeta(meta PacketMeta, pathType string) {
 		inFl.packets.Add(1)
 		inFl.lastSeenUnix.Store(e.nowFn().UnixNano())
 		inFl.setPath(pathType)
+		if isFIN {
+			inFl.closing.Store(true)
+		}
 		e.mu.RUnlock()
 		return
 	}
@@ -420,6 +439,9 @@ func (e *Engine) TrackOutboundMeta(meta PacketMeta, pathType string) {
 		outFl.packets.Add(1)
 		outFl.lastSeenUnix.Store(e.nowFn().UnixNano())
 		outFl.setPath(pathType)
+		if isFIN {
+			outFl.closing.Store(true)
+		}
 		e.mu.RUnlock()
 		return
 	}
@@ -436,6 +458,9 @@ func (e *Engine) TrackOutboundMeta(meta PacketMeta, pathType string) {
 		inFl.packets.Add(1)
 		inFl.lastSeenUnix.Store(nowNano)
 		inFl.setPath(pathType)
+		if isFIN {
+			inFl.closing.Store(true)
+		}
 		return
 	}
 	if outFl, exists := e.outboundFlows[key]; exists {
@@ -443,6 +468,9 @@ func (e *Engine) TrackOutboundMeta(meta PacketMeta, pathType string) {
 		outFl.packets.Add(1)
 		outFl.lastSeenUnix.Store(nowNano)
 		outFl.setPath(pathType)
+		if isFIN {
+			outFl.closing.Store(true)
+		}
 		return
 	}
 	if len(e.outboundFlows) < 4096 {
@@ -453,18 +481,35 @@ func (e *Engine) TrackOutboundMeta(meta PacketMeta, pathType string) {
 
 // GC expires idle flows older than idleTimeout and moves them to closedFlows.
 func (e *Engine) GC(idleTimeout time.Duration) {
+	e.GCByProtocol(idleTimeout, idleTimeout)
+}
+
+// GCByProtocol expires idle flows using a longer idle window for established TCP
+// connections (so idle SSH/TCP keepalives are not dropped as unsolicited inbound)
+// while expiring closing (FIN-seen) TCP, UDP, and ICMP flows after otherIdleTimeout.
+func (e *Engine) GCByProtocol(tcpIdleTimeout, otherIdleTimeout time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	cutoffNano := e.nowFn().Add(-idleTimeout).UnixNano()
+	now := e.nowFn()
+	tcpCutoffNano := now.Add(-tcpIdleTimeout).UnixNano()
+	otherCutoffNano := now.Add(-otherIdleTimeout).UnixNano()
 	for k, fl := range e.inboundFlows {
-		if fl.lastSeenUnix.Load() < cutoffNano {
+		cutoff := otherCutoffNano
+		if fl.key.proto == "tcp" && !fl.closing.Load() {
+			cutoff = tcpCutoffNano
+		}
+		if fl.lastSeenUnix.Load() < cutoff {
 			fl.active = false
 			e.appendClosedLocked(e.toEventLocked(fl))
 			delete(e.inboundFlows, k)
 		}
 	}
 	for k, fl := range e.outboundFlows {
-		if fl.lastSeenUnix.Load() < cutoffNano {
+		cutoff := otherCutoffNano
+		if fl.key.proto == "tcp" && !fl.closing.Load() {
+			cutoff = tcpCutoffNano
+		}
+		if fl.lastSeenUnix.Load() < cutoff {
 			fl.active = false
 			e.appendClosedLocked(e.toEventLocked(fl))
 			delete(e.outboundFlows, k)

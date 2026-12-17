@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/star5o/peergate/pkg/protocol"
 )
@@ -82,6 +83,70 @@ func TestStatefulACLAndHotRevocation(t *testing.T) {
 	}
 	if !sawAllowed || !sawBlocked {
 		t.Fatalf("expected both allowed & blocked flow records, got %+v", flows)
+	}
+}
+
+func makeIPv4UDP(srcIP, dstIP string, srcPort, dstPort uint16) []byte {
+	pkt := make([]byte, 28)
+	pkt[0] = 0x45
+	binary.BigEndian.PutUint16(pkt[2:4], 28)
+	pkt[8] = 64
+	pkt[9] = 17 // UDP
+	s := netip.MustParseAddr(srcIP).As4()
+	d := netip.MustParseAddr(dstIP).As4()
+	copy(pkt[12:16], s[:])
+	copy(pkt[16:20], d[:])
+	binary.BigEndian.PutUint16(pkt[20:22], srcPort)
+	binary.BigEndian.PutUint16(pkt[22:24], dstPort)
+	binary.BigEndian.PutUint16(pkt[24:26], 8)
+	return pkt
+}
+
+func TestGCByProtocolLongLivedTCPAndClosingFIN(t *testing.T) {
+	eng := NewEngine()
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	eng.nowFn = func() time.Time { return now }
+
+	peers := []protocol.PeerInfo{
+		{NodeID: "n-srv", Name: "srv", OverlayIP: "10.8.0.14"},
+	}
+	// Visitor node denies all unsolicited inbound by default.
+	eng.UpdatePolicy("n-visitor", "visitor", "10.8.0.18", "deny", nil, peers)
+
+	// 1. Visitor initiates outbound TCP (ephemeral 41463 -> srv:22) and UDP (55000 -> srv:53).
+	eng.TrackOutbound(makeIPv4TCP("10.8.0.18", "10.8.0.14", 41463, 22, tcpFlagSYN), protocol.PathLANRelay)
+	eng.TrackOutbound(makeIPv4UDP("10.8.0.18", "10.8.0.14", 55000, 53), protocol.PathLANRelay)
+
+	// 2. Advance 2 hours (Linux default tcp_keepalive_time) and run GC.
+	now = now.Add(2 * time.Hour)
+	eng.GCByProtocol(3*time.Hour, 90*time.Second)
+
+	// UDP flow must have expired (return UDP packet blocked).
+	if ok, rule := eng.CheckInbound(makeIPv4UDP("10.8.0.14", "10.8.0.18", 53, 55000), protocol.PathLANRelay); ok || rule != "default-deny" {
+		t.Fatalf("expected expired UDP flow to be blocked, got ok=%v rule=%q", ok, rule)
+	}
+
+	// Established TCP flow must still accept server-side TCP keepalive/ACK return packet!
+	if ok, rule := eng.CheckInbound(makeIPv4TCP("10.8.0.14", "10.8.0.18", 22, 41463, tcpFlagACK), protocol.PathLANRelay); !ok || rule != "established-outbound" {
+		t.Fatalf("expected long-lived TCP keepalive return packet allowed, got ok=%v rule=%q", ok, rule)
+	}
+
+	// 3. Once a TCP FIN is seen, flow should expire after the short 90s timeout.
+	if ok, _ := eng.CheckInbound(makeIPv4TCP("10.8.0.14", "10.8.0.18", 22, 41463, tcpFlagFIN|tcpFlagACK), protocol.PathLANRelay); !ok {
+		t.Fatal("expected FIN|ACK on established flow to be allowed")
+	}
+	now = now.Add(2 * time.Minute)
+	eng.GCByProtocol(3*time.Hour, 90*time.Second)
+	if ok, rule := eng.CheckInbound(makeIPv4TCP("10.8.0.14", "10.8.0.18", 22, 41463, tcpFlagACK), protocol.PathLANRelay); ok || rule != "default-deny" {
+		t.Fatalf("expected FIN-closed TCP flow to expire after 90s, got ok=%v rule=%q", ok, rule)
+	}
+
+	// 4. Fresh established TCP flow idle past 3h should expire cleanly.
+	eng.TrackOutbound(makeIPv4TCP("10.8.0.18", "10.8.0.14", 43686, 22, tcpFlagSYN), protocol.PathLANRelay)
+	now = now.Add(3*time.Hour + time.Minute)
+	eng.GCByProtocol(3*time.Hour, 90*time.Second)
+	if ok, rule := eng.CheckInbound(makeIPv4TCP("10.8.0.14", "10.8.0.18", 22, 43686, tcpFlagACK), protocol.PathLANRelay); ok || rule != "default-deny" {
+		t.Fatalf("expected TCP flow idle >3h to expire, got ok=%v rule=%q", ok, rule)
 	}
 }
 

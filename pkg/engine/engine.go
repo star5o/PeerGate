@@ -1067,7 +1067,9 @@ func (e *Engine) gcLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if e.acl != nil {
-				e.acl.GC(90 * time.Second)
+				// Keep established TCP flows across Linux's default 2h tcp_keepalive_time,
+				// while quickly expiring closing (FIN) TCP, UDP, and ICMP flows.
+				e.acl.GCByProtocol(3*time.Hour, 90*time.Second)
 			}
 		}
 	}
@@ -1116,11 +1118,7 @@ func discoverDirectEndpoints(port uint16, overlayCIDR string) []string {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		lname := strings.ToLower(ifc.Name)
-		if strings.HasPrefix(lname, "utun") || strings.HasPrefix(lname, "pg") ||
-			strings.HasPrefix(lname, "wg") || strings.HasPrefix(lname, "docker") ||
-			isDockerBridge(lname) || strings.HasPrefix(lname, "veth") ||
-			strings.HasPrefix(lname, "virbr") || strings.HasPrefix(lname, "tailscale") {
+		if isExcludedDirectInterface(ifc.Name) {
 			continue
 		}
 		addrs, err := ifc.Addrs()
@@ -1155,6 +1153,22 @@ func discoverDirectEndpoints(port uint16, overlayCIDR string) []string {
 		}
 	}
 	return eps
+}
+
+// isExcludedDirectInterface filters out PeerGate/WireGuard/Docker/VM overlay
+// interfaces while deliberately preserving generic VPN/tunnel interfaces (e.g.
+// corporate tun/ppp adapters) so PeerGate can still discover direct paths over them.
+func isExcludedDirectInterface(name string) bool {
+	lname := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(lname, "utun") ||
+		strings.HasPrefix(lname, "pg") ||
+		strings.HasPrefix(lname, "wg") ||
+		strings.HasPrefix(lname, "rf") ||
+		strings.HasPrefix(lname, "docker") ||
+		isDockerBridge(lname) ||
+		strings.HasPrefix(lname, "veth") ||
+		strings.HasPrefix(lname, "virbr") ||
+		strings.HasPrefix(lname, "tailscale")
 }
 
 // isDockerBridge matches Docker-created bridge interfaces (br-<12 hex chars>) while preserving
