@@ -547,7 +547,7 @@ export function AccessPanel({
           <div>
             <h2 className="text-sm font-semibold">访问控制规则（谁能连谁）</h2>
             <p className="text-xs text-muted-foreground">
-              默认全端口放行（有状态防火墙自动放行回包），其余未放行流量默认拒绝；如需精细限制端口可展开高级选项
+              支持按分组或按单个设备放行/禁止（也可在「设备与拓扑」直接点开某台设备可视化勾选）；有状态防火墙自动放行回包
             </p>
           </div>
           <button

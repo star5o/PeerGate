@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   Copy,
   Eye,
   EyeOff,
@@ -8,6 +9,7 @@ import {
   Lock,
   Radio,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   UserX,
   X,
@@ -16,6 +18,7 @@ import { api, EffectiveAccessSummary, fmtBytes, fmtTime, NodeItem } from '../api
 
 interface Props {
   node: NodeItem | null;
+  allNodes: NodeItem[];
   onClose: () => void;
   onRefresh: () => void;
   onShareNode: (nodeId: string) => void;
@@ -23,15 +26,32 @@ interface Props {
   notify: (msg: string) => void;
 }
 
-export function NodeDrawer({ node, onClose, onRefresh, onShareNode, onTightenAdmin, notify }: Props) {
+export function NodeDrawer({ node, allNodes, onClose, onRefresh, onShareNode, onTightenAdmin, notify }: Props) {
   const [preview, setPreview] = useState<EffectiveAccessSummary | null>(null);
   const [loading, setLoading] = useState(false);
+  const [accessTab, setAccessTab] = useState<'outbound' | 'inbound'>('outbound');
+  const [selectedOut, setSelectedOut] = useState<string[]>([]);
+  const [selectedIn, setSelectedIn] = useState<string[]>([]);
+  const [origOut, setOrigOut] = useState<string[]>([]);
+  const [origIn, setOrigIn] = useState<string[]>([]);
+  const [savingAccess, setSavingAccess] = useState(false);
+
+  const otherNodes = useMemo(
+    () => (node ? allNodes.filter((n) => n.id !== node.id && !n.disabled) : []),
+    [allNodes, node?.id],
+  );
 
   const loadPreview = async (id: string) => {
     setLoading(true);
     try {
       const res = await api<EffectiveAccessSummary>(`/api/v1/nodes/${id}/effective-access`);
       setPreview(res);
+      const outIDs = res.visible_peers.filter((p) => p.outbound_ports !== '').map((p) => p.node_id).sort();
+      const inIDs = res.visible_peers.filter((p) => p.inbound_ports !== '').map((p) => p.node_id).sort();
+      setSelectedOut(outIDs);
+      setOrigOut(outIDs);
+      setSelectedIn(inIDs);
+      setOrigIn(inIDs);
     } catch (_) {
       setPreview(null);
     } finally {
@@ -40,11 +60,55 @@ export function NodeDrawer({ node, onClose, onRefresh, onShareNode, onTightenAdm
   };
 
   useEffect(() => {
-    if (node) loadPreview(node.id);
-    else setPreview(null);
+    if (node) {
+      setAccessTab('outbound');
+      loadPreview(node.id);
+    } else {
+      setPreview(null);
+    }
   }, [node?.id, node?.approved, node?.disabled, node?.relay_enabled]);
 
   if (!node) return null;
+
+  const sameSet = (a: string[], b: string[]) =>
+    a.length === b.length && [...a].sort().every((v, i) => v === [...b].sort()[i]);
+  const outDirty = !sameSet(selectedOut, origOut);
+  const inDirty = !sameSet(selectedIn, origIn);
+  const accessDirty = outDirty || inDirty;
+
+  const toggleID = (list: string[], id: string) =>
+    list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
+
+  const handleSaveNodeAccess = async () => {
+    if (!node || !accessDirty) return;
+    setSavingAccess(true);
+    try {
+      const body: Record<string, any> = { protocols: 'all', ports: '*' };
+      if (outDirty) body.outbound_node_ids = selectedOut;
+      if (inDirty) body.inbound_node_ids = selectedIn;
+      const res = await api<{ preview?: EffectiveAccessSummary }>(`/api/v1/nodes/${node.id}/access`, {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      });
+      if (res.preview) {
+        setPreview(res.preview);
+        const outIDs = res.preview.visible_peers.filter((p) => p.outbound_ports !== '').map((p) => p.node_id).sort();
+        const inIDs = res.preview.visible_peers.filter((p) => p.inbound_ports !== '').map((p) => p.node_id).sort();
+        setSelectedOut(outIDs);
+        setOrigOut(outIDs);
+        setSelectedIn(inIDs);
+        setOrigIn(inIDs);
+      } else {
+        await loadPreview(node.id);
+      }
+      onRefresh();
+      notify(`已更新 ${node.name} 的设备访问权限（1 秒内热生效）`);
+    } catch (err: any) {
+      notify('保存权限失败: ' + err.message);
+    } finally {
+      setSavingAccess(false);
+    }
+  };
 
   const copy = (text: string, label: string) => {
     navigator.clipboard?.writeText(text);
@@ -174,6 +238,120 @@ export function NodeDrawer({ node, onClose, onRefresh, onShareNode, onTightenAdm
               </div>
             </div>
           )}
+
+          {/* Per-Device Access Control Editor */}
+          <div className="rounded-xl border border-border p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-semibold flex items-center gap-1.5">
+                <SlidersHorizontal className="h-3.5 w-3.5 text-primary" />
+                按设备编辑访问权限
+              </div>
+              <div className="inline-flex rounded-lg border border-border bg-muted/50 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setAccessTab('outbound')}
+                  className={`rounded-md px-2 py-0.5 font-medium ${
+                    accessTab === 'outbound' ? 'bg-card text-foreground shadow-2xs' : 'text-muted-foreground'
+                  }`}
+                >
+                  它能访问 ({selectedOut.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAccessTab('inbound')}
+                  className={`rounded-md px-2 py-0.5 font-medium ${
+                    accessTab === 'inbound' ? 'bg-card text-foreground shadow-2xs' : 'text-muted-foreground'
+                  }`}
+                >
+                  谁能连它 ({selectedIn.length})
+                </button>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-muted-foreground">
+              {accessTab === 'outbound'
+                ? `勾选允许 ${node.name} 主动访问的目标设备（仅覆盖此设备，不影响同分组其他设备）`
+                : `勾选允许哪些设备主动连入 ${node.name}（有状态放行回包，支持反向连接容器/工作站）`}
+            </p>
+
+            <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
+              {otherNodes.length === 0 ? (
+                <div className="rounded-lg bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">当前网络没有其他设备</div>
+              ) : (
+                otherNodes.map((peer) => {
+                  const list = accessTab === 'outbound' ? selectedOut : selectedIn;
+                  const checked = list.includes(peer.id);
+                  return (
+                    <button
+                      key={peer.id}
+                      type="button"
+                      onClick={() => {
+                        if (accessTab === 'outbound') setSelectedOut((cur) => toggleID(cur, peer.id));
+                        else setSelectedIn((cur) => toggleID(cur, peer.id));
+                      }}
+                      className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                        checked
+                          ? 'border-primary/40 bg-primary/8 text-foreground'
+                          : 'border-border/70 bg-muted/20 text-muted-foreground hover:bg-muted/45'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                            checked ? 'border-primary bg-primary text-primary-foreground' : 'border-border bg-background'
+                          }`}
+                        >
+                          {checked && <Check className="h-3 w-3" />}
+                        </span>
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${peer.online ? 'bg-emerald-500' : 'bg-zinc-400'}`} />
+                        <span className="font-medium truncate">{peer.name}</span>
+                        <span className="font-mono text-[10px] opacity-70">{peer.overlay_ip}</span>
+                      </div>
+                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px]">{peer.role}</span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const allIDs = otherNodes.map((p) => p.id);
+                    if (accessTab === 'outbound') setSelectedOut(allIDs);
+                    else setSelectedIn(allIDs);
+                  }}
+                  className="rounded-md border border-border px-2 py-1 text-[11px] hover:bg-muted"
+                >
+                  全选
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (accessTab === 'outbound') setSelectedOut([]);
+                    else setSelectedIn([]);
+                  }}
+                  className="rounded-md border border-border px-2 py-1 text-[11px] hover:bg-muted"
+                >
+                  清空
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={!accessDirty || savingAccess}
+                onClick={handleSaveNodeAccess}
+                className={`rounded-lg px-3 py-1.5 text-[11px] font-medium transition-opacity ${
+                  accessDirty
+                    ? 'bg-primary text-primary-foreground hover:opacity-90'
+                    : 'border border-border bg-muted/40 text-muted-foreground cursor-not-allowed'
+                }`}
+              >
+                {savingAccess ? '下发中…' : accessDirty ? '保存设备权限（1秒热生效）' : '权限已是最新'}
+              </button>
+            </div>
+          </div>
 
           {/* WYSIWYG Effective Access Preview */}
           <div className="rounded-xl border border-border p-4 space-y-3">

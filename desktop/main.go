@@ -20,6 +20,7 @@ import (
 	"github.com/star5o/peergate/pkg/engine"
 	"github.com/star5o/peergate/pkg/localapi"
 	"github.com/star5o/peergate/pkg/protocol"
+	"github.com/star5o/peergate/pkg/updater"
 	desktopassets "github.com/star5o/peergate/web/desktop"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -268,6 +269,16 @@ func main() {
 		go modeAction(protocol.ModeRelay)
 	})
 	menu.AddSeparator()
+	updateItem := menu.Add("检查更新…")
+	updateItem.OnClick(func(_ *application.Context) {
+		showWindow()
+		application.InvokeAsync(func() {
+			if win != nil {
+				win.ExecJS("window.__pgOpenUpdateModal && window.__pgOpenUpdateModal()")
+			}
+		})
+	})
+	menu.AddSeparator()
 	if embeddedMode {
 		menu.Add("退出 PeerGate").OnClick(func(_ *application.Context) {
 			quitDesktop()
@@ -290,9 +301,55 @@ func main() {
 		tray.OnDoubleClick(showWindow)
 	}
 
-	// Background status sync for tray tooltip, status header, and active routing mode checkmark.
+	// Background status sync for tray tooltip, status header, active routing mode checkmark,
+	// and daily background update notifications.
 	// Starts once the native UI loop is ready to avoid any pre-Run main-thread race.
 	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(_ *application.ApplicationEvent) {
+		var latestUpdateVer atomic.Value
+		latestUpdateVer.Store("")
+
+		// Daily background update poller (first check 8s after launch, then every 24h via control-plane cache).
+		go func() {
+			checkDaily := func() {
+				if isQuitting.Load() {
+					return
+				}
+				srvURL := ""
+				if embeddedMode && eng != nil {
+					srvURL = eng.Status().ServerURL
+				} else {
+					srvURL = resolveDesktopServerURL(daemonURL, *statePath)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				info, err := updater.CheckWithServer(ctx, srvURL, engine.Version, desktopComponent(), false)
+				cancel()
+				if err != nil || info == nil {
+					return
+				}
+				nextVer := ""
+				if info.UpdateAvailable && info.LatestVersion != "" {
+					nextVer = info.LatestVersion
+				}
+				latestUpdateVer.Store(nextVer)
+			}
+
+			time.Sleep(8 * time.Second)
+			lastCheck := time.Now()
+			checkDaily()
+			// Tick hourly so laptop sleep/wake cycles still trigger promptly once 24h elapses.
+			ticker := time.NewTicker(1 * time.Hour)
+			defer ticker.Stop()
+			for range ticker.C {
+				if isQuitting.Load() {
+					return
+				}
+				if time.Since(lastCheck) >= 24*time.Hour {
+					lastCheck = time.Now()
+					checkDaily()
+				}
+			}
+		}()
+
 		go func() {
 			var lastSig string
 			syncOnce := func() {
@@ -328,6 +385,13 @@ func main() {
 					tooltip = "PeerGate · 未连接"
 				}
 
+				updVer, _ := latestUpdateVer.Load().(string)
+				updateLabel := "检查更新…"
+				if updVer != "" {
+					updateLabel = "⬆ 发现新版本 v" + updVer + "（点击更新）"
+					tooltip += " · 有新版本 v" + updVer
+				}
+
 				toggleLabel := "连接隧道"
 				if running {
 					toggleLabel = "断开隧道"
@@ -340,7 +404,7 @@ func main() {
 					mode = protocol.ModeRelay
 				}
 
-				sig := statusLabel + "|" + toggleLabel + "|" + mode
+				sig := statusLabel + "|" + toggleLabel + "|" + mode + "|" + updateLabel
 				if sig == lastSig {
 					return
 				}
@@ -352,6 +416,7 @@ func main() {
 					}
 					statusItem.SetLabel(statusLabel)
 					toggleTunnelItem.SetLabel(toggleLabel)
+					updateItem.SetLabel(updateLabel)
 					modeAutoItem.SetChecked(mode == protocol.ModeAuto)
 					modeDirectItem.SetChecked(mode == protocol.ModeDirectOnly)
 					modeRelayItem.SetChecked(mode == protocol.ModeRelay)

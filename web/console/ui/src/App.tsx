@@ -277,7 +277,14 @@ export default function App() {
     [authed, isAdmin, notify],
   );
 
-  useEffect(() => { checkServerUpdate(false); }, [checkServerUpdate]);
+  useEffect(() => {
+    checkServerUpdate(false);
+    if (!authed || !isAdmin) return;
+    const id = setInterval(() => {
+      checkServerUpdate(false);
+    }, 24 * 60 * 60 * 1000);
+    return () => clearInterval(id);
+  }, [checkServerUpdate, authed, isAdmin]);
 
   useEffect(() => {
     if (!authed || !isAdmin) return;
@@ -1056,6 +1063,7 @@ export default function App() {
 
       <NodeDrawer
         node={drawerNode}
+        allNodes={nodes}
         onClose={() => setDrawerNodeID(null)}
         onRefresh={loadAll}
         onShareNode={(id) => openShareModal([id])}

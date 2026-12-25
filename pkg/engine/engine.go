@@ -26,6 +26,7 @@ import (
 	"github.com/star5o/peergate/pkg/hosts"
 	"github.com/star5o/peergate/pkg/protocol"
 	"github.com/star5o/peergate/pkg/transport"
+	"github.com/star5o/peergate/pkg/userspace"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
 )
@@ -63,6 +64,11 @@ type Options struct {
 	MTU             int
 	CustomTUN       tun.Device // Optional: injected Android VpnService TUN or in-memory test TUN
 	SkipIfaceConfig bool       // True when CustomTUN manages IP/routes (Android / unit tests)
+	TUNMode         string     // "" or "system" (default OS TUN), "userspace" (rootless gVisor netstack), or "auto" (fallback to userspace)
+	UserspaceProxy  string     // Combined SOCKS5+HTTP proxy listen addr in userspace mode (default 127.0.0.1:1055; "off" disables)
+	AutoInboundTCP  *bool      // Nil = enabled by default in userspace mode (forward overlay :<port> to 127.0.0.1:<port>)
+	InboundForwards map[uint16]string
+	LocalForwards   []userspace.LocalForwardSpec
 	Protector       transport.SocketProtector
 	DisableDirect   bool
 	DisableUDP      bool
@@ -124,6 +130,10 @@ type StatusSnapshot struct {
 	AdvertisedRoutes []string             `json:"advertised_routes"`
 	ApprovedRoutes   []string             `json:"approved_routes"`
 	ManageHosts      bool                      `json:"manage_hosts"`
+	Userspace        bool                      `json:"userspace,omitempty"`
+	ProxyAddr        string                    `json:"proxy_addr,omitempty"`
+	InboundForwards  []string                  `json:"inbound_forwards,omitempty"`
+	LocalForwards    []string                  `json:"local_forwards,omitempty"`
 	JumpRelayWanted  bool                      `json:"jump_relay_wanted"`
 	JumpRelay        *protocol.JumpRelayStatus `json:"jump_relay,omitempty"`
 	TxBytes          uint64                    `json:"tx_bytes"`
@@ -152,11 +162,13 @@ type Engine struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	wgDev     *device.Device
-	bind      *transport.Bind
-	acl       *acl.Engine
-	tunDev    tun.Device
-	jumpRelay *jumpRelayRunner
+	wgDev           *device.Device
+	bind            *transport.Bind
+	acl             *acl.Engine
+	tunDev          tun.Device
+	userspaceStack  *userspace.Stack
+	skipIfaceActive bool
+	jumpRelay       *jumpRelayRunner
 }
 
 // DefaultStatePath returns ~/.config/peergate/state.json.
@@ -417,14 +429,62 @@ func (e *Engine) Start(parentCtx context.Context) error {
 	cached := e.state.CachedBundle
 	e.mu.Unlock()
 
-	var rawTUN tun.Device
+	var (
+		rawTUN    tun.Device
+		usStack   *userspace.Stack
+		skipCfg   = e.opts.SkipIfaceConfig
+	)
 	if customTUN != nil {
 		rawTUN = customTUN
 	} else {
-		rawTUN, err = createOSTUN(e.opts.InterfaceName, e.opts.MTU)
-		if err != nil {
-			e.setErr(fmt.Sprintf("create TUN: %v", err))
-			return err
+		tunMode := strings.ToLower(strings.TrimSpace(e.opts.TUNMode))
+		useUserspace := tunMode == "userspace"
+		if !useUserspace {
+			rawTUN, err = createOSTUN(e.opts.InterfaceName, e.opts.MTU)
+			if err != nil {
+				if tunMode == "auto" {
+					e.opts.Logf("system TUN unavailable (%v); falling back to userspace networking", err)
+					useUserspace = true
+				} else {
+					err = fmt.Errorf("create TUN: %w (hint: use --userspace or --tun=auto in rootless/container environments without NET_ADMIN)", err)
+					e.setErr(err.Error())
+					return err
+				}
+			}
+		}
+		if useUserspace {
+			var initIP netip.Addr
+			if cached != nil && cached.OverlayIP != "" {
+				if ip, perr := netip.ParseAddr(strings.TrimSpace(cached.OverlayIP)); perr == nil {
+					initIP = ip
+				}
+			}
+			proxyAddr := strings.TrimSpace(e.opts.UserspaceProxy)
+			if proxyAddr == "" {
+				proxyAddr = userspace.DefaultProxyAddr
+			}
+			autoInbound := true
+			if e.opts.AutoInboundTCP != nil {
+				autoInbound = *e.opts.AutoInboundTCP
+			}
+			usStack, err = userspace.New(userspace.Config{
+				MTU:             e.opts.MTU,
+				LocalIP:         initIP,
+				ProxyAddr:       proxyAddr,
+				AutoInboundTCP:  autoInbound,
+				InboundForwards: e.opts.InboundForwards,
+				LocalForwards:   e.opts.LocalForwards,
+				ResolveHost:     e.resolvePeerHostname,
+				Logf:            e.opts.Logf,
+			})
+			if err != nil {
+				e.setErr(fmt.Sprintf("create userspace TUN: %v", err))
+				return err
+			}
+			rawTUN = usStack
+			skipCfg = true
+			e.opts.Logf("userspace networking active (no NET_ADMIN required; proxy=%s, inbound=%v)",
+				usStack.ProxyAddr(), usStack.InboundForwardSummary())
 		}
 	}
 	ifaceName, _ := rawTUN.Name()
@@ -465,6 +525,8 @@ func (e *Engine) Start(parentCtx context.Context) error {
 	e.wgDev = wgDev
 	e.bind = bind
 	e.tunDev = rawTUN
+	e.userspaceStack = usStack
+	e.skipIfaceActive = skipCfg
 	e.ifaceName = ifaceName
 	e.running = true
 	e.lastErr = ""
@@ -495,12 +557,15 @@ func (e *Engine) Stop() {
 	wgDev := e.wgDev
 	ifaceName := e.ifaceName
 	prevRoutes := e.appliedPeerRoutes
-	skipCfg := e.opts.SkipIfaceConfig
+	skipCfg := e.opts.SkipIfaceConfig || e.skipIfaceActive
+	usStack := e.userspaceStack
 	manageHosts := e.shouldManageHostsLocked()
 	hostsPath := e.opts.HostsPath
 	e.wgDev = nil
 	e.bind = nil
 	e.tunDev = nil
+	e.userspaceStack = nil
+	e.skipIfaceActive = false
 	e.appliedIP = ""
 	e.appliedCIDR = ""
 	e.appliedPeerRoutes = nil
@@ -520,6 +585,9 @@ func (e *Engine) Stop() {
 	}
 	if wgDev != nil {
 		wgDev.Close()
+	}
+	if usStack != nil {
+		_ = usStack.Close()
 	}
 }
 
@@ -660,6 +728,7 @@ func (e *Engine) Status() StatusSnapshot {
 	ctrlOnline := e.controlOnline
 	lastErr := e.lastErr
 	bind := e.bind
+	usStack := e.userspaceStack
 	e.mu.RUnlock()
 
 	snap := StatusSnapshot{
@@ -678,11 +747,17 @@ func (e *Engine) Status() StatusSnapshot {
 		AdvertisedRoutes: append([]string{}, st.AdvertisedRoutes...),
 		ApprovedRoutes:   []string{},
 		ManageHosts:      e.shouldManageHostsLocked(),
+		Userspace:        usStack != nil,
 		JumpRelayWanted:  st.JumpRelayWanted != nil && *st.JumpRelayWanted,
 		LastError:        lastErr,
 		Peers:            []PeerStatusView{},
 		Relays:           []protocol.RelayInfo{},
 		ActiveFlows:      []protocol.FlowEvent{},
+	}
+	if usStack != nil {
+		snap.ProxyAddr = usStack.ProxyAddr()
+		snap.InboundForwards = usStack.InboundForwardSummary()
+		snap.LocalForwards = usStack.LocalForwardSummary()
 	}
 	if e.jumpRelay != nil {
 		snap.JumpRelay = e.jumpRelay.status()
@@ -777,7 +852,8 @@ func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
 	wgDev := e.wgDev
 	bind := e.bind
 	ifaceName := e.ifaceName
-	skipCfg := e.opts.SkipIfaceConfig
+	skipCfg := e.opts.SkipIfaceConfig || e.skipIfaceActive
+	usStack := e.userspaceStack
 	prevIP := e.appliedIP
 	prevCIDR := e.appliedCIDR
 	prevPeerRoutes := e.appliedPeerRoutes
@@ -789,6 +865,14 @@ func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
 		e.lastErr = ""
 	}
 	e.mu.Unlock()
+
+	if usStack != nil && b.OverlayIP != "" {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(b.OverlayIP)); err == nil {
+			if err := usStack.SetLocalIP(ip); err != nil {
+				e.opts.Logf("userspace SetLocalIP warning: %v", err)
+			}
+		}
+	}
 
 	if !skipCfg && ifaceName != "" && (b.OverlayIP != prevIP || b.NetworkCIDR != prevCIDR) {
 		if err := configureInterface(ifaceName, b.OverlayIP, b.NetworkCIDR, e.opts.MTU); err != nil {
@@ -1184,4 +1268,48 @@ func isDockerBridge(lname string) bool {
 		}
 	}
 	return true
+}
+
+// resolvePeerHostname resolves PeerGate overlay hostnames (e.g. "server.pg" or "server")
+// from the current cached bundle for userspace SOCKS5/HTTP proxy and local port forwards.
+func (e *Engine) resolvePeerHostname(host string) (netip.Addr, bool) {
+	q := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(host, ".")))
+	if q == "" {
+		return netip.Addr{}, false
+	}
+	e.mu.RLock()
+	b := e.state.CachedBundle
+	e.mu.RUnlock()
+	if b == nil {
+		return netip.Addr{}, false
+	}
+	domain := strings.ToLower(strings.TrimSpace(b.HostDomain))
+	if domain == "" {
+		domain = hosts.DefaultDomain
+	}
+	match := func(name, hostname, ipStr string) (netip.Addr, bool) {
+		if ipStr == "" {
+			return netip.Addr{}, false
+		}
+		ln := strings.ToLower(strings.TrimSpace(name))
+		lhn := strings.ToLower(strings.TrimSpace(hostname))
+		if lhn == "" && ln != "" {
+			lhn = strings.ToLower(hosts.Hostname(name, domain))
+		}
+		if q == lhn || q == ln || (ln != "" && q == ln+"."+domain) {
+			if ip, err := netip.ParseAddr(strings.TrimSpace(ipStr)); err == nil {
+				return ip, true
+			}
+		}
+		return netip.Addr{}, false
+	}
+	if ip, ok := match(b.NodeName, "", b.OverlayIP); ok {
+		return ip, true
+	}
+	for _, p := range b.Peers {
+		if ip, ok := match(p.Name, p.Hostname, p.OverlayIP); ok {
+			return ip, true
+		}
+	}
+	return netip.Addr{}, false
 }

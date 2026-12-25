@@ -172,6 +172,16 @@
     $('cidrPill').textContent = 'CIDR: ' + (st.network_cidr || '—');
     $('hostPill').textContent = st.hostname || ('*.' + (st.host_domain || 'pg'));
     $('hostPill').dataset.copy = st.hostname || '';
+    const usPill = $('userspacePill');
+    if (usPill) {
+      if (st.userspace) {
+        usPill.style.display = '';
+        usPill.textContent = st.proxy_addr ? ('用户态 · ' + st.proxy_addr) : '用户态';
+        usPill.dataset.copy = st.proxy_addr ? ('socks5h://' + st.proxy_addr) : '';
+      } else {
+        usPill.style.display = 'none';
+      }
+    }
     $('pathPill').innerHTML = st.running ? (!st.approved ? '<span class="pill amber">待审批</span>' : pathBadge(st.primary_path)) : '已停止';
     $('ctrlStatus').textContent = st.control_online ? '控制面在线 · ' + st.server_url : (st.last_error || ('控制面离线 · ' + (st.server_url || '')));
     $('nodeNameLabel').textContent = st.role ? ('角色: ' + st.role) : '';
@@ -350,11 +360,40 @@
     } catch (err) { showToast('入网失败: ' + err.message); }
   });
 
+  const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  const LAST_CHECK_KEY = 'pg_last_update_check_ts';
+  const DISMISSED_VER_KEY = 'pg_dismissed_update_ver';
+  const DISMISSED_TS_KEY = 'pg_dismissed_update_ts';
+
+  function shouldShowUpdateBanner(info) {
+    if (!info || !info.update_available || !info.latest_version) return false;
+    const dismissedVer = localStorage.getItem(DISMISSED_VER_KEY) || '';
+    const dismissedTs = Number(localStorage.getItem(DISMISSED_TS_KEY) || '0');
+    if (dismissedVer === info.latest_version && (Date.now() - dismissedTs) < UPDATE_CHECK_INTERVAL_MS) {
+      return false;
+    }
+    return true;
+  }
+
+  function renderUpdateBanner(info) {
+    const banner = $('updateBanner');
+    if (!banner) return;
+    if (!shouldShowUpdateBanner(info)) {
+      banner.style.display = 'none';
+      return;
+    }
+    $('updateBannerText').textContent = `发现新版本 v${info.latest_version}（当前 v${info.current_version}），升级不影响现有配置`;
+    if ($('bannerApplyBtn')) {
+      $('bannerApplyBtn').style.display = info.can_auto_apply ? '' : 'none';
+    }
+    banner.style.display = 'flex';
+  }
+
   async function checkForUpdate(force = false, openModal = false) {
     if (openModal) {
       $('updateModal').style.display = 'flex';
       $('updTitle').textContent = '检查更新';
-      $('updMeta').textContent = '正在连接 GitHub Releases 检查最新版本…';
+      $('updMeta').textContent = '正在检查最新版本…';
       $('updNotes').textContent = '';
       $('updApplyBtn').style.display = 'none';
       $('updOpenBtn').style.display = 'none';
@@ -362,7 +401,14 @@
     try {
       const info = await api('/api/update' + (force ? '?force=1' : ''));
       lastUpdateInfo = info;
+      localStorage.setItem(LAST_CHECK_KEY, String(Date.now()));
       $('updateDot')?.classList.toggle('show', Boolean(info.update_available));
+      if ($('versionBadge')) {
+        $('versionBadge').title = info.update_available
+          ? `发现新版本 v${info.latest_version}，点击立即更新`
+          : '点击检查更新';
+      }
+      renderUpdateBanner(info);
       if (openModal) renderUpdateModal(info);
     } catch (err) {
       if (openModal) {
@@ -372,6 +418,40 @@
       }
     }
   }
+
+  function maybeDailyUpdateCheck() {
+    const lastTs = Number(localStorage.getItem(LAST_CHECK_KEY) || '0');
+    if (Date.now() - lastTs >= UPDATE_CHECK_INTERVAL_MS) {
+      checkForUpdate(false, false);
+    }
+  }
+
+  window.__pgOpenUpdateModal = () => checkForUpdate(false, true);
+
+  $('bannerDetailBtn')?.addEventListener('click', () => {
+    if (lastUpdateInfo) {
+      $('updateModal').style.display = 'flex';
+      renderUpdateModal(lastUpdateInfo);
+    } else {
+      checkForUpdate(false, true);
+    }
+  });
+  $('bannerApplyBtn')?.addEventListener('click', () => {
+    if (lastUpdateInfo) {
+      $('updateModal').style.display = 'flex';
+      renderUpdateModal(lastUpdateInfo);
+      $('updApplyBtn')?.click();
+    } else {
+      checkForUpdate(false, true);
+    }
+  });
+  $('bannerDismissBtn')?.addEventListener('click', () => {
+    if (lastUpdateInfo?.latest_version) {
+      localStorage.setItem(DISMISSED_VER_KEY, lastUpdateInfo.latest_version);
+      localStorage.setItem(DISMISSED_TS_KEY, String(Date.now()));
+    }
+    if ($('updateBanner')) $('updateBanner').style.display = 'none';
+  });
 
   function renderUpdateModal(info) {
     if (info.update_available) {
@@ -436,4 +516,8 @@
   poll();
   setInterval(poll, 2500);
   setTimeout(() => checkForUpdate(false, false), 3000);
+  setInterval(maybeDailyUpdateCheck, 60 * 60 * 1000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) maybeDailyUpdateCheck();
+  });
 })();

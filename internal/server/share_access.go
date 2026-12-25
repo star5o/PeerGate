@@ -41,6 +41,45 @@ func (s *Server) handleNodeEffectiveAccess(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, summary)
 }
 
+func (s *Server) handleSetNodeAccess(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	node, err := s.store.GetNode(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	var req struct {
+		OutboundNodeIDs *[]string `json:"outbound_node_ids"`
+		InboundNodeIDs  *[]string `json:"inbound_node_ids"`
+		Protocols       string    `json:"protocols"`
+		Ports           string    `json:"ports"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.OutboundNodeIDs == nil && req.InboundNodeIDs == nil {
+		writeError(w, http.StatusBadRequest, "请提供 outbound_node_ids 或 inbound_node_ids")
+		return
+	}
+	res, err := s.store.SetNodeAccess(id, req.OutboundNodeIDs, req.InboundNodeIDs, req.Protocols, req.Ports)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	outCnt, inCnt := -1, -1
+	if req.OutboundNodeIDs != nil {
+		outCnt = len(*req.OutboundNodeIDs)
+	}
+	if req.InboundNodeIDs != nil {
+		inCnt = len(*req.InboundNodeIDs)
+	}
+	s.audit(r, s.currentUser(r), "node.access.update", "node", node.ID,
+		fmt.Sprintf("name=%s out=%d in=%d allow_added=%d deny_added=%d", node.Name, outCnt, inCnt, res.AllowRulesAdded, res.DenyRulesAdded))
+	go s.BroadcastNetwork(node.NetworkID)
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleGroupEffectiveAccess(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	netID := r.URL.Query().Get("network_id")

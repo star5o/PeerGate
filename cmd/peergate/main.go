@@ -24,6 +24,7 @@ import (
 	"github.com/star5o/peergate/pkg/protocol"
 	"github.com/star5o/peergate/pkg/service"
 	"github.com/star5o/peergate/pkg/updater"
+	"github.com/star5o/peergate/pkg/userspace"
 )
 
 const defaultLocalAPI = "http://127.0.0.1:31090"
@@ -83,7 +84,7 @@ func printUsage() {
 
 Usage:
   peergate join --server https://pg.example.com --code PG-XXXX-XXXX [--name device] [--ip 10.8.0.15]
-  peergate daemon [--listen 127.0.0.1:31090] [--port 31820] [--iface pg0] [--advertise-routes 192.168.1.0/24] [--hosts=true] [--open]
+  peergate daemon [--listen 127.0.0.1:31090] [--port 31820] [--iface pg0] [--userspace] [--tun system|userspace|auto] [--proxy 127.0.0.1:1055] [--forward 22=2222] [--local-forward 127.0.0.1:2214=10.8.0.14:22] [--advertise-routes 192.168.1.0/24] [--hosts=true] [--open]
   peergate service <install|uninstall|start|stop|status>  Install/manage OS background service (launchd/systemd/Windows SCM)
   peergate routes [list | set <cidr1,cidr2> | clear]      Advertise LAN subnets as a Subnet Router
   peergate jump-relay <on|off|status>                     Toggle embedded stateless jump-relay on this node
@@ -158,12 +159,31 @@ func cmdDaemon(args []string) {
 	statePath := fs.String("state", engine.DefaultStatePath(), "State file path")
 	iface := fs.String("iface", "pg0", "TUN interface name (Linux/Windows; macOS uses utun)")
 	port := fs.Uint("port", protocol.DefaultDirectUDPPort, "Direct LAN UDP listen port")
+	userspaceFlag := fs.Bool("userspace", envBool("PEERGATE_USERSPACE"), "Run rootless userspace networking (gVisor netstack, no NET_ADMIN or /dev/net/tun required)")
+	tunMode := fs.String("tun", envOr("PEERGATE_TUN_MODE", "system"), "TUN mode: system | userspace | auto (fallback to userspace when TUN is unavailable)")
+	proxyAddr := fs.String("proxy", envOr("PEERGATE_USERSPACE_PROXY", userspace.DefaultProxyAddr), "Userspace outbound SOCKS5+HTTP proxy listen address (set 'off' to disable)")
+	inboundFwd := fs.String("forward", envOr("PEERGATE_INBOUND_FORWARDS", ""), "Userspace inbound port overrides (e.g. 22=2222,8080=127.0.0.1:8000)")
+	autoInbound := fs.Bool("auto-inbound", true, "Userspace mode: auto-forward inbound overlay TCP :<port> to 127.0.0.1:<port>")
+	localFwd := fs.String("local-forward", envOr("PEERGATE_LOCAL_FORWARDS", ""), "Userspace outbound local port forwards (e.g. 127.0.0.1:2214=10.8.0.14:22)")
 	advRoutes := fs.String("advertise-routes", envOr("PEERGATE_ADVERTISE_ROUTES", ""), "Comma-separated private LAN CIDRs to advertise as Subnet Router (e.g. 192.168.1.0/24)")
 	manageHosts := fs.Bool("hosts", true, "Automatically sync zero-DNS-conflict # PeerGate block in OS hosts file")
 	autoStart := fs.Bool("up", true, "Automatically bring up tunnel if already joined")
 	openUI := fs.Bool("open", false, "Open local UI in browser")
 	_ = fs.Parse(args)
 
+	effectiveTUNMode := strings.ToLower(strings.TrimSpace(*tunMode))
+	if *userspaceFlag {
+		effectiveTUNMode = "userspace"
+	}
+	inMap, err := userspace.ParseInboundForwards(*inboundFwd)
+	if err != nil {
+		log.Fatalf("invalid --forward: %v", err)
+	}
+	localSpecs, err := userspace.ParseLocalForwards(*localFwd)
+	if err != nil {
+		log.Fatalf("invalid --local-forward: %v", err)
+	}
+	ai := *autoInbound
 	mh := *manageHosts
 	var routeList []string
 	for _, r := range strings.Split(*advRoutes, ",") {
@@ -180,6 +200,11 @@ func cmdDaemon(args []string) {
 			StatePath:       *statePath,
 			InterfaceName:   *iface,
 			DirectPort:      uint16(*port),
+			TUNMode:         effectiveTUNMode,
+			UserspaceProxy:  *proxyAddr,
+			AutoInboundTCP:  &ai,
+			InboundForwards: inMap,
+			LocalForwards:   localSpecs,
 			ManageHosts:     &mh,
 			AdvertiseRoutes: routeList,
 		})
@@ -231,18 +256,30 @@ func cmdDaemon(args []string) {
 }
 
 func cmdUp(args []string) {
-	fs := flag.NewFlagSet("up", flag.ExitOnError)
-	apiAddr := fs.String("api", envOr("PEERGATE_LOCAL_API", defaultLocalAPI), "Local daemon API URL")
-	_ = fs.Parse(args)
+	apiAddr := envOr("PEERGATE_LOCAL_API", defaultLocalAPI)
+	hasDaemonFlags := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--api" && i+1 < len(args) {
+			apiAddr = args[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--api=") {
+			apiAddr = strings.TrimPrefix(a, "--api=")
+			continue
+		}
+		hasDaemonFlags = true
+	}
 
-	if daemonAlive(*apiAddr) {
-		if _, err := postLocal(*apiAddr+"/api/up", nil); err != nil {
+	if !hasDaemonFlags && daemonAlive(apiAddr) {
+		if _, err := postLocal(apiAddr+"/api/up", nil); err != nil {
 			log.Fatalf("up failed: %v", err)
 		}
-		cmdStatus([]string{"--api", *apiAddr})
+		cmdStatus([]string{"--api", apiAddr})
 		return
 	}
-	// No daemon running: run foreground daemon + tunnel directly.
+	// No daemon running (or explicit daemon/userspace flags passed): run foreground daemon + tunnel directly.
 	cmdDaemon(args)
 }
 
@@ -295,6 +332,18 @@ func cmdStatus(args []string) {
 	fmt.Println()
 	if len(snap.AdvertisedRoutes) > 0 || len(snap.ApprovedRoutes) > 0 {
 		fmt.Printf("Subnets: advertised=%v  approved=%v\n", snap.AdvertisedRoutes, snap.ApprovedRoutes)
+	}
+	if snap.Userspace {
+		fmt.Printf("TUN:     userspace (rootless gVisor netstack, no NET_ADMIN required)\n")
+		if snap.ProxyAddr != "" {
+			fmt.Printf("Proxy:   socks5h://%s  |  http://%s\n", snap.ProxyAddr, snap.ProxyAddr)
+		}
+		if len(snap.InboundForwards) > 0 {
+			fmt.Printf("Inbound: %s\n", strings.Join(snap.InboundForwards, ", "))
+		}
+		if len(snap.LocalForwards) > 0 {
+			fmt.Printf("Forward: %s\n", strings.Join(snap.LocalForwards, ", "))
+		}
 	}
 	fmt.Printf("Hosts:   managed=%v (*.%s)\n", snap.ManageHosts, snap.HostDomain)
 	if snap.LastError != "" {
@@ -736,4 +785,9 @@ func envOr(k, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envBool(k string) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
+	return v == "1" || v == "true" || v == "yes" || v == "on"
 }

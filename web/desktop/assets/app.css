@@ -157,6 +157,32 @@ input, textarea, code, pre, .hero-ip, .mono, td, .upd-notes {
   background: var(--green);
 }
 .upd-dot.show { display: inline-block; }
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--green-soft);
+  border: 1px solid rgba(24, 154, 88, .28);
+  font-size: 12.5px;
+}
+.update-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 550;
+  color: var(--fg);
+  min-width: 0;
+}
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .onboard-guide { border-left: 3px solid var(--accent); }
 .guide-steps {
   margin: 0;

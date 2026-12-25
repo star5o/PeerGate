@@ -211,6 +211,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/nodes", s.requireAdmin(s.handleCreateNode))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}", s.requireAdmin(s.handleUpdateNode))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/effective-access", s.requireAdmin(s.handleNodeEffectiveAccess))
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/access", s.requireAdmin(s.handleSetNodeAccess))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/approve", s.requireAdmin(s.handleApproveNode))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/routes", s.requireAdmin(s.handleApproveNodeRoutes))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/jump-relay", s.requireAdmin(s.handleSetNodeJumpRelay))
