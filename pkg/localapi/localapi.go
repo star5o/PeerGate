@@ -55,6 +55,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/routes", s.handleRoutes)
 	mux.HandleFunc("POST /api/hosts", s.handleHosts)
 	mux.HandleFunc("POST /api/jump-relay", s.handleJumpRelay)
+	mux.HandleFunc("POST /api/upstream-proxy", s.handleUpstreamProxy)
 	mux.HandleFunc("POST /api/restart", s.handleRestart)
 	mux.HandleFunc("GET /api/update", s.handleUpdateCheck)
 	mux.HandleFunc("GET /api/flows", s.handleFlows)
@@ -183,6 +184,23 @@ func (s *Server) handleJumpRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.eng.SetJumpRelayWanted(req.Enabled); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.eng.Status())
+}
+
+func (s *Server) handleUpstreamProxy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Proxy     string `json:"proxy"`
+		File      string `json:"file"`
+		Reconnect bool   `json:"reconnect"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.eng.SetUpstreamProxy(req.Proxy, req.File, req.Reconnect); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

@@ -153,6 +153,7 @@ type relayClient struct {
 	info   protocol.RelayInfo
 	bind   *Bind
 	cancel context.CancelFunc
+	wakeCh chan struct{}
 
 	mu         sync.RWMutex
 	udpConn    *net.UDPConn
@@ -172,6 +173,7 @@ type relayClient struct {
 type Options struct {
 	DirectPort    uint16
 	Protector     SocketProtector
+	UpstreamProxy *UpstreamProxy
 	DisableDirect bool
 	DisableUDP    bool
 	ProbeInterval time.Duration
@@ -510,6 +512,7 @@ func (b *Bind) ApplyConfig(peers []protocol.PeerInfo, relays []protocol.RelayInf
 			rc := &relayClient{
 				info:     wanted[id],
 				bind:     b,
+				wakeCh:   make(chan struct{}, 1),
 				wsSendCh: make(chan []byte, 2048),
 			}
 			b.relays[id] = rc
@@ -1380,6 +1383,34 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 	}
 }
 
+// WakeRelays interrupts WSS reconnect backoff on all relays (and optionally closes active
+// WSS connections so refreshed upstream proxy credentials take effect immediately).
+func (b *Bind) WakeRelays(forceReconnect bool) {
+	b.mu.RLock()
+	relays := make([]*relayClient, 0, len(b.relays))
+	for _, rc := range b.relays {
+		relays = append(relays, rc)
+	}
+	b.mu.RUnlock()
+
+	for _, rc := range relays {
+		if rc.wakeCh != nil {
+			select {
+			case rc.wakeCh <- struct{}{}:
+			default:
+			}
+		}
+		if forceReconnect {
+			rc.mu.RLock()
+			ws := rc.wsConn
+			rc.mu.RUnlock()
+			if ws != nil {
+				_ = ws.Close()
+			}
+		}
+	}
+}
+
 func (rc *relayClient) wssLoop(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -1393,6 +1424,7 @@ func (rc *relayClient) wssLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-rc.wakeCh:
 		case <-time.After(2 * time.Second):
 		}
 	}
@@ -1402,15 +1434,17 @@ func (rc *relayClient) runWSSSession(ctx context.Context) error {
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 8 * time.Second,
 	}
+	netDialer := &net.Dialer{Timeout: 8 * time.Second}
 	if rc.bind.opts.Protector != nil {
 		prot := rc.bind.opts.Protector
-		netDialer := &net.Dialer{
-			Timeout: 8 * time.Second,
-			Control: func(network, address string, c syscall.RawConn) error {
-				_ = c.Control(func(fd uintptr) { prot.Protect(int(fd)) })
-				return nil
-			},
+		netDialer.Control = func(network, address string, c syscall.RawConn) error {
+			_ = c.Control(func(fd uintptr) { prot.Protect(int(fd)) })
+			return nil
 		}
+	}
+	if rc.bind.opts.UpstreamProxy != nil {
+		dialer.NetDialContext = rc.bind.opts.UpstreamProxy.WebsocketNetDialContext(rc.info.WSSURL, netDialer.DialContext)
+	} else if rc.bind.opts.Protector != nil {
 		dialer.NetDialContext = netDialer.DialContext
 	}
 	if rc.info.CertSHA256 != "" {

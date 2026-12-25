@@ -60,6 +60,8 @@ func main() {
 		cmdRoutes(args)
 	case "jump-relay":
 		cmdJumpRelay(args)
+	case "set-proxy", "upstream-proxy":
+		cmdSetProxy(args)
 	case "service":
 		cmdService(args)
 	case "ui":
@@ -84,7 +86,8 @@ func printUsage() {
 
 Usage:
   peergate join --server https://pg.example.com --code PG-XXXX-XXXX [--name device] [--ip 10.8.0.15]
-  peergate daemon [--listen 127.0.0.1:31090] [--port 31820] [--iface pg0] [--userspace] [--tun system|userspace|auto] [--proxy 127.0.0.1:1055] [--forward 22=2222] [--local-forward 127.0.0.1:2214=10.8.0.14:22] [--advertise-routes 192.168.1.0/24] [--hosts=true] [--open]
+  peergate daemon [--listen 127.0.0.1:31090] [--port 31820] [--iface pg0] [--userspace] [--tun system|userspace|auto] [--proxy 127.0.0.1:1055] [--forward 22=2222] [--local-forward 127.0.0.1:2214=10.8.0.14:22] [--upstream-proxy off|env|<url>] [--upstream-proxy-file <path>] [--disable-udp] [--advertise-routes 192.168.1.0/24] [--hosts=true] [--open]
+  peergate set-proxy <url|env|off> [--file <path>] [--reconnect]  Hot-update daemon upstream proxy (for rotating credentials)
   peergate service <install|uninstall|start|stop|status>  Install/manage OS background service (launchd/systemd/Windows SCM)
   peergate routes [list | set <cidr1,cidr2> | clear]      Advertise LAN subnets as a Subnet Router
   peergate jump-relay <on|off|status>                     Toggle embedded stateless jump-relay on this node
@@ -107,6 +110,8 @@ func cmdJoin(args []string) {
 	code := fs.String("code", "", "Invite code (e.g. PG-XXXX-XXXX)")
 	name := fs.String("name", "", "Device display name (defaults to hostname)")
 	ip := fs.String("ip", "", "Preferred overlay IP inside network CIDR (optional)")
+	upstreamProxy := fs.String("upstream-proxy", envOr("PEERGATE_UPSTREAM_PROXY", "off"), "Optional upstream proxy for control-plane requests: off | env | <url>")
+	upstreamProxyFile := fs.String("upstream-proxy-file", envOr("PEERGATE_UPSTREAM_PROXY_FILE", ""), "Optional file containing upstream proxy URL")
 	statePath := fs.String("state", engine.DefaultStatePath(), "State file path")
 	apiAddr := fs.String("api", envOr("PEERGATE_LOCAL_API", defaultLocalAPI), "Local daemon API URL")
 	_ = fs.Parse(args)
@@ -138,7 +143,11 @@ func cmdJoin(args []string) {
 		return
 	}
 
-	eng := engine.New(engine.Options{StatePath: *statePath})
+	eng := engine.New(engine.Options{
+		StatePath:         *statePath,
+		UpstreamProxy:     *upstreamProxy,
+		UpstreamProxyFile: *upstreamProxyFile,
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	bundle, err := eng.Join(ctx, *srv, *code, *name, *ip)
@@ -165,6 +174,9 @@ func cmdDaemon(args []string) {
 	inboundFwd := fs.String("forward", envOr("PEERGATE_INBOUND_FORWARDS", ""), "Userspace inbound port overrides (e.g. 22=2222,8080=127.0.0.1:8000)")
 	autoInbound := fs.Bool("auto-inbound", true, "Userspace mode: auto-forward inbound overlay TCP :<port> to 127.0.0.1:<port>")
 	localFwd := fs.String("local-forward", envOr("PEERGATE_LOCAL_FORWARDS", ""), "Userspace outbound local port forwards (e.g. 127.0.0.1:2214=10.8.0.14:22)")
+	upstreamProxy := fs.String("upstream-proxy", envOr("PEERGATE_UPSTREAM_PROXY", "off"), "Optional upstream proxy for control/relay WSS (default 'off' = direct, no Clash conflict; use 'env' or proxy URL)")
+	upstreamProxyFile := fs.String("upstream-proxy-file", envOr("PEERGATE_UPSTREAM_PROXY_FILE", ""), "Optional file re-read on every reconnect for rotating upstream proxy credentials")
+	disableUDP := fs.Bool("disable-udp", envBool("PEERGATE_DISABLE_UDP"), "Disable direct/relay UDP and use WSS relays only (useful in strict HTTP-proxy-only containers)")
 	advRoutes := fs.String("advertise-routes", envOr("PEERGATE_ADVERTISE_ROUTES", ""), "Comma-separated private LAN CIDRs to advertise as Subnet Router (e.g. 192.168.1.0/24)")
 	manageHosts := fs.Bool("hosts", true, "Automatically sync zero-DNS-conflict # PeerGate block in OS hosts file")
 	autoStart := fs.Bool("up", true, "Automatically bring up tunnel if already joined")
@@ -197,16 +209,19 @@ func cmdDaemon(args []string) {
 		defer cancel()
 
 		eng := engine.New(engine.Options{
-			StatePath:       *statePath,
-			InterfaceName:   *iface,
-			DirectPort:      uint16(*port),
-			TUNMode:         effectiveTUNMode,
-			UserspaceProxy:  *proxyAddr,
-			AutoInboundTCP:  &ai,
-			InboundForwards: inMap,
-			LocalForwards:   localSpecs,
-			ManageHosts:     &mh,
-			AdvertiseRoutes: routeList,
+			StatePath:         *statePath,
+			InterfaceName:     *iface,
+			DirectPort:        uint16(*port),
+			TUNMode:           effectiveTUNMode,
+			UserspaceProxy:    *proxyAddr,
+			AutoInboundTCP:    &ai,
+			InboundForwards:   inMap,
+			LocalForwards:     localSpecs,
+			UpstreamProxy:     *upstreamProxy,
+			UpstreamProxyFile: *upstreamProxyFile,
+			DisableUDP:        *disableUDP,
+			ManageHosts:       &mh,
+			AdvertiseRoutes:   routeList,
 		})
 
 		if *autoStart && eng.Status().Joined {
@@ -344,6 +359,9 @@ func cmdStatus(args []string) {
 		if len(snap.LocalForwards) > 0 {
 			fmt.Printf("Forward: %s\n", strings.Join(snap.LocalForwards, ", "))
 		}
+	}
+	if snap.UpstreamProxy != "" {
+		fmt.Printf("Upstream: %s\n", snap.UpstreamProxy)
 	}
 	fmt.Printf("Hosts:   managed=%v (*.%s)\n", snap.ManageHosts, snap.HostDomain)
 	if snap.LastError != "" {
@@ -724,8 +742,79 @@ func printPeersTable(peers []engine.PeerStatusView) {
 	_ = tw.Flush()
 }
 
+func cmdSetProxy(args []string) {
+	fs := flag.NewFlagSet("set-proxy", flag.ExitOnError)
+	apiAddr := fs.String("api", envOr("PEERGATE_LOCAL_API", defaultLocalAPI), "Local daemon API URL")
+	proxyFile := fs.String("file", "", "Optional proxy file path re-read on every reconnect")
+	reconnect := fs.Bool("reconnect", false, "Force active control/relay WSS sessions to reconnect immediately")
+
+	// Allow flags before or after the positional proxy argument (e.g. `set-proxy "$HTTPS_PROXY" --reconnect`).
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--reconnect" || a == "-reconnect" || strings.HasPrefix(a, "--reconnect=") || strings.HasPrefix(a, "-reconnect=") {
+			flagArgs = append(flagArgs, a)
+			continue
+		}
+		if a == "--api" || a == "-api" || a == "--file" || a == "-file" {
+			flagArgs = append(flagArgs, a)
+			if i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--api=") || strings.HasPrefix(a, "-api=") ||
+			strings.HasPrefix(a, "--file=") || strings.HasPrefix(a, "-file=") {
+			flagArgs = append(flagArgs, a)
+			continue
+		}
+		posArgs = append(posArgs, a)
+	}
+	_ = fs.Parse(flagArgs)
+
+	proxySpec := ""
+	if len(posArgs) > 0 {
+		proxySpec = strings.TrimSpace(posArgs[0])
+	}
+	if proxySpec == "" && strings.TrimSpace(*proxyFile) == "" {
+		log.Fatal("usage: peergate set-proxy <url|env|off> [--file /path/to/proxy] [--reconnect]")
+	}
+	if !daemonAlive(*apiAddr) {
+		log.Fatalf("PeerGate daemon is not running at %s", *apiAddr)
+	}
+	body, _ := json.Marshal(map[string]any{
+		"proxy":     proxySpec,
+		"file":      strings.TrimSpace(*proxyFile),
+		"reconnect": *reconnect,
+	})
+	resp, err := postLocal(*apiAddr+"/api/upstream-proxy", body)
+	if err != nil {
+		log.Fatalf("set-proxy failed: %v", err)
+	}
+	var snap engine.StatusSnapshot
+	if json.Unmarshal(resp, &snap) == nil {
+		if snap.UpstreamProxy != "" {
+			fmt.Printf("Upstream proxy updated: %s\n", snap.UpstreamProxy)
+		} else {
+			fmt.Println("Upstream proxy disabled (direct connections).")
+		}
+		return
+	}
+	fmt.Println("Upstream proxy updated.")
+}
+
+func localHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy: nil, // Local daemon loopback API must never be routed through HTTP_PROXY.
+		},
+	}
+}
+
 func daemonAlive(apiAddr string) bool {
-	c := &http.Client{Timeout: 800 * time.Millisecond}
+	c := localHTTPClient(800 * time.Millisecond)
 	resp, err := c.Get(apiAddr + "/api/status")
 	if err != nil {
 		return false
@@ -735,7 +824,7 @@ func daemonAlive(apiAddr string) bool {
 }
 
 func fetchStatus(apiAddr, statePath string) engine.StatusSnapshot {
-	c := &http.Client{Timeout: 2 * time.Second}
+	c := localHTTPClient(2 * time.Second)
 	if resp, err := c.Get(apiAddr + "/api/status"); err == nil {
 		defer resp.Body.Close()
 		var snap engine.StatusSnapshot
@@ -748,7 +837,7 @@ func fetchStatus(apiAddr, statePath string) engine.StatusSnapshot {
 }
 
 func postLocal(endpoint string, body []byte) ([]byte, error) {
-	c := &http.Client{Timeout: 15 * time.Second}
+	c := localHTTPClient(15 * time.Second)
 	resp, err := c.Post(endpoint, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return nil, err

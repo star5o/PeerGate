@@ -67,9 +67,11 @@ type Options struct {
 	TUNMode         string     // "" or "system" (default OS TUN), "userspace" (rootless gVisor netstack), or "auto" (fallback to userspace)
 	UserspaceProxy  string     // Combined SOCKS5+HTTP proxy listen addr in userspace mode (default 127.0.0.1:1055; "off" disables)
 	AutoInboundTCP  *bool      // Nil = enabled by default in userspace mode (forward overlay :<port> to 127.0.0.1:<port>)
-	InboundForwards map[uint16]string
-	LocalForwards   []userspace.LocalForwardSpec
-	Protector       transport.SocketProtector
+	InboundForwards   map[uint16]string
+	LocalForwards     []userspace.LocalForwardSpec
+	UpstreamProxy     string // Optional: "off" (default, direct), "env", or proxy URL (http/https/socks5/socks5h)
+	UpstreamProxyFile string // Optional: file path re-read on every reconnect for rotating proxy credentials
+	Protector         transport.SocketProtector
 	DisableDirect   bool
 	DisableUDP      bool
 	ManageHosts     *bool    // Nil = enabled by default when !SkipIfaceConfig
@@ -134,6 +136,7 @@ type StatusSnapshot struct {
 	ProxyAddr        string                    `json:"proxy_addr,omitempty"`
 	InboundForwards  []string                  `json:"inbound_forwards,omitempty"`
 	LocalForwards    []string                  `json:"local_forwards,omitempty"`
+	UpstreamProxy    string                    `json:"upstream_proxy,omitempty"`
 	JumpRelayWanted  bool                      `json:"jump_relay_wanted"`
 	JumpRelay        *protocol.JumpRelayStatus `json:"jump_relay,omitempty"`
 	TxBytes          uint64                    `json:"tx_bytes"`
@@ -169,6 +172,9 @@ type Engine struct {
 	userspaceStack  *userspace.Stack
 	skipIfaceActive bool
 	jumpRelay       *jumpRelayRunner
+	upstreamProxy   *transport.UpstreamProxy
+	controlWakeCh   chan struct{}
+	controlConn     *websocket.Conn
 }
 
 // DefaultStatePath returns ~/.config/peergate/state.json.
@@ -197,10 +203,17 @@ func New(opts Options) *Engine {
 	if opts.Logf == nil {
 		opts.Logf = log.Printf
 	}
+	upProxy, upErr := transport.NewUpstreamProxy(opts.UpstreamProxy, opts.UpstreamProxyFile)
+	if upErr != nil {
+		opts.Logf("upstream proxy configuration warning: %v", upErr)
+		upProxy, _ = transport.NewUpstreamProxy("off", "")
+	}
 	e := &Engine{
-		opts:      opts,
-		acl:       acl.NewEngine(),
-		jumpRelay: newJumpRelayRunner(opts.Logf),
+		opts:          opts,
+		acl:           acl.NewEngine(),
+		jumpRelay:     newJumpRelayRunner(opts.Logf),
+		upstreamProxy: upProxy,
+		controlWakeCh: make(chan struct{}, 1),
 	}
 	e.loadState()
 	if len(opts.AdvertiseRoutes) > 0 {
@@ -285,7 +298,7 @@ func (e *Engine) Join(ctx context.Context, serverURL, inviteCode, nodeName, pref
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := e.httpClient(15 * time.Second)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, err
@@ -384,7 +397,7 @@ func (e *Engine) FetchConfig(ctx context.Context) (*protocol.NodeConfigBundle, e
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := e.httpClient(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -492,6 +505,7 @@ func (e *Engine) Start(parentCtx context.Context) error {
 	bind := transport.NewBind(localPub, transport.Options{
 		DirectPort:    e.opts.DirectPort,
 		Protector:     e.opts.Protector,
+		UpstreamProxy: e.upstreamProxy,
 		DisableDirect: e.opts.DisableDirect,
 		DisableUDP:    e.opts.DisableUDP,
 		ProbeInterval: e.opts.ProbeInterval,
@@ -759,6 +773,9 @@ func (e *Engine) Status() StatusSnapshot {
 		snap.InboundForwards = usStack.InboundForwardSummary()
 		snap.LocalForwards = usStack.LocalForwardSummary()
 	}
+	if e.upstreamProxy != nil && e.upstreamProxy.Configured() {
+		snap.UpstreamProxy = e.upstreamProxy.Summary()
+	}
 	if e.jumpRelay != nil {
 		snap.JumpRelay = e.jumpRelay.status()
 		if snap.JumpRelay != nil && snap.JumpRelay.Enabled {
@@ -969,15 +986,59 @@ func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
 	return nil
 }
 
+func (e *Engine) httpClient(timeout time.Duration) *http.Client {
+	if e.upstreamProxy != nil && e.upstreamProxy.Configured() {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = e.upstreamProxy.HTTPProxyFunc()
+		return &http.Client{Timeout: timeout, Transport: tr}
+	}
+	return &http.Client{Timeout: timeout}
+}
+
+// SetUpstreamProxy hot-updates the upstream proxy spec and/or file path at runtime.
+// It immediately wakes any disconnected control-plane or relay reconnect loops (e.g. after 407)
+// without restarting the daemon; set forceReconnect=true to also cycle active WSS sessions.
+func (e *Engine) SetUpstreamProxy(spec, filePath string, forceReconnect bool) error {
+	if e.upstreamProxy == nil {
+		up, err := transport.NewUpstreamProxy(spec, filePath)
+		if err != nil {
+			return err
+		}
+		e.upstreamProxy = up
+	} else if err := e.upstreamProxy.Set(spec, filePath); err != nil {
+		return err
+	}
+
+	e.mu.RLock()
+	bind := e.bind
+	ctrlConn := e.controlConn
+	e.mu.RUnlock()
+
+	if e.controlWakeCh != nil {
+		select {
+		case e.controlWakeCh <- struct{}{}:
+		default:
+		}
+	}
+	if forceReconnect && ctrlConn != nil {
+		_ = ctrlConn.Close()
+	}
+	if bind != nil {
+		bind.WakeRelays(forceReconnect)
+	}
+	return nil
+}
+
 func (e *Engine) controlLoop(ctx context.Context) {
 	backoff := 1 * time.Second
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		kicked, err := e.runControlSession(ctx)
+		kicked, connected, err := e.runControlSession(ctx)
 		e.mu.Lock()
 		e.controlOnline = false
+		e.controlConn = nil
 		if err != nil && ctx.Err() == nil {
 			e.lastErr = err.Error()
 		}
@@ -988,9 +1049,14 @@ func (e *Engine) controlLoop(ctx context.Context) {
 			go e.Stop()
 			return
 		}
+		if connected {
+			backoff = 1 * time.Second
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-e.controlWakeCh:
+			backoff = 1 * time.Second
 		case <-time.After(backoff):
 			if backoff < 15*time.Second {
 				backoff *= 2
@@ -999,7 +1065,7 @@ func (e *Engine) controlLoop(ctx context.Context) {
 	}
 }
 
-func (e *Engine) runControlSession(ctx context.Context) (kicked bool, err error) {
+func (e *Engine) runControlSession(ctx context.Context) (kicked bool, connected bool, err error) {
 	e.mu.RLock()
 	srvURL := e.state.ServerURL
 	tok := e.state.NodeToken
@@ -1007,32 +1073,36 @@ func (e *Engine) runControlSession(ctx context.Context) (kicked bool, err error)
 
 	wsURL, err := buildControlWSURL(srvURL, tok)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	nd := &net.Dialer{Timeout: 10 * time.Second}
 	if e.opts.Protector != nil {
 		prot := e.opts.Protector
-		nd := &net.Dialer{
-			Timeout: 10 * time.Second,
-			Control: func(network, address string, c syscall.RawConn) error {
-				_ = c.Control(func(fd uintptr) { prot.Protect(int(fd)) })
-				return nil
-			},
+		nd.Control = func(network, address string, c syscall.RawConn) error {
+			_ = c.Control(func(fd uintptr) { prot.Protect(int(fd)) })
+			return nil
 		}
+	}
+	if e.upstreamProxy != nil {
+		dialer.NetDialContext = e.upstreamProxy.WebsocketNetDialContext(wsURL, nd.DialContext)
+	} else if e.opts.Protector != nil {
 		dialer.NetDialContext = nd.DialContext
 	}
 
 	ws, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer ws.Close()
 
 	e.mu.Lock()
 	e.controlOnline = true
+	e.controlConn = ws
 	e.lastErr = ""
 	e.mu.Unlock()
+	connected = true
 
 	var writeMu sync.Mutex
 	sendJSON := func(v any) error {
@@ -1066,7 +1136,7 @@ func (e *Engine) runControlSession(ctx context.Context) (kicked bool, err error)
 		_, data, err := ws.ReadMessage()
 		if err != nil {
 			<-hbDone
-			return false, err
+			return false, connected, err
 		}
 		var env struct {
 			Type    string          `json:"type"`
@@ -1090,7 +1160,7 @@ func (e *Engine) runControlSession(ctx context.Context) (kicked bool, err error)
 			_ = json.Unmarshal(env.Payload, &kr)
 			e.setErr("kicked: " + kr.Reason)
 			<-hbDone
-			return true, errors.New("kicked: " + kr.Reason)
+			return true, connected, errors.New("kicked: " + kr.Reason)
 		}
 	}
 }
