@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -93,6 +94,8 @@ type PeerStatusView struct {
 	OS             string   `json:"os"`
 	Role           string   `json:"role"`
 	Online          bool     `json:"online"`
+	ControlOnline   bool     `json:"control_online,omitempty"`
+	DataPlaneAlive  bool     `json:"data_plane_alive,omitempty"`
 	AllowedPorts    string   `json:"allowed_ports"`
 	RouteMode       string   `json:"route_mode,omitempty"`
 	RouteRelayID    string   `json:"route_relay_id,omitempty"`
@@ -162,6 +165,9 @@ type Engine struct {
 	appliedCIDR       string
 	appliedPeerRoutes []string
 	ifaceName         string
+
+	wgSyncMu       sync.Mutex
+	appliedWGPeers map[string][]string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -542,6 +548,7 @@ func (e *Engine) Start(parentCtx context.Context) error {
 	e.userspaceStack = usStack
 	e.skipIfaceActive = skipCfg
 	e.ifaceName = ifaceName
+	e.appliedWGPeers = nil
 	e.running = true
 	e.lastErr = ""
 	e.mu.Unlock()
@@ -583,6 +590,7 @@ func (e *Engine) Stop() {
 	e.appliedIP = ""
 	e.appliedCIDR = ""
 	e.appliedPeerRoutes = nil
+	e.appliedWGPeers = nil
 	e.mu.Unlock()
 
 	if !skipCfg && len(prevRoutes) > 0 && ifaceName != "" {
@@ -836,6 +844,7 @@ func (e *Engine) Status() StatusSnapshot {
 				OS:             p.OS,
 				Role:           p.Role,
 				Online:         p.Online,
+				ControlOnline:  p.Online,
 				AllowedPorts:   p.AllowedPorts,
 				RouteMode:      p.RouteMode,
 				RouteRelayID:   p.RouteRelayID,
@@ -848,6 +857,10 @@ func (e *Engine) Status() StatusSnapshot {
 				pv.RTTMs = pt.RTTMs
 				pv.DirectReachable = pt.DirectReachable
 				pv.DirectRTTMs = pt.DirectRTTMs
+				pv.DataPlaneAlive = pt.DataPlaneAlive
+				if pt.DataPlaneAlive {
+					pv.Online = true
+				}
 				pv.TxBytes = pt.TxBytes
 				pv.RxBytes = pt.RxBytes
 			}
@@ -962,28 +975,115 @@ func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
 		bind.ApplyConfig(b.Peers, filteredRelays, b.RelayTicket)
 	}
 
-	// Sync WireGuard UAPI peers cleanly (least-privilege: ONLY peers & approved subnets in bundle!).
+	// Incrementally sync WireGuard UAPI peers (least-privilege, zero handshake disruption):
+	// NEVER send replace_peers=true on routine config_push updates, as wireguard-go tears down
+	// active peer sessions/keypairs and causes transient disconnects whenever any node flaps.
 	if wgDev != nil {
-		var sb strings.Builder
-		sb.WriteString("replace_peers=true\n")
-		for _, p := range b.Peers {
-			pubHex, err := protocol.KeyBase64ToHex(p.PubKey)
-			if err != nil {
-				continue
-			}
-			sb.WriteString("public_key=" + pubHex + "\n")
-			sb.WriteString("endpoint=pg:" + pubHex + "\n")
-			sb.WriteString("allowed_ip=" + p.OverlayIP + "/32\n")
-			for _, sub := range p.ApprovedRoutes {
-				sb.WriteString("allowed_ip=" + sub + "\n")
-			}
-			sb.WriteString("persistent_keepalive_interval=25\n")
+		e.wgSyncMu.Lock()
+		e.mu.RLock()
+		prevPeers := e.appliedWGPeers
+		e.mu.RUnlock()
+
+		ipc, nextPeers := buildWGPeerDiffIPC(prevPeers, b.Peers)
+		var ipcErr error
+		if ipc != "" {
+			ipcErr = wgDev.IpcSet(ipc)
 		}
-		if err := wgDev.IpcSet(sb.String()); err != nil {
-			return fmt.Errorf("wireguard peer sync: %w", err)
+		if ipcErr == nil {
+			e.mu.Lock()
+			e.appliedWGPeers = nextPeers
+			e.mu.Unlock()
+		}
+		e.wgSyncMu.Unlock()
+		if ipcErr != nil {
+			return fmt.Errorf("wireguard peer sync: %w", ipcErr)
 		}
 	}
 	return nil
+}
+
+// buildWGPeerDiffIPC computes a minimal incremental WireGuard UAPI config update.
+// Unchanged peers are omitted completely so active Noise handshakes and keypairs stay intact.
+func buildWGPeerDiffIPC(prev map[string][]string, peers []protocol.PeerInfo) (string, map[string][]string) {
+	next := make(map[string][]string, len(peers))
+	for _, p := range peers {
+		pubHex, err := protocol.KeyBase64ToHex(p.PubKey)
+		if err != nil {
+			continue
+		}
+		seen := make(map[string]struct{}, 1+len(p.ApprovedRoutes))
+		allowed := make([]string, 0, 1+len(p.ApprovedRoutes))
+		if ip := strings.TrimSpace(p.OverlayIP); ip != "" {
+			cidr := ip + "/32"
+			seen[cidr] = struct{}{}
+			allowed = append(allowed, cidr)
+		}
+		for _, sub := range p.ApprovedRoutes {
+			sub = strings.TrimSpace(sub)
+			if sub == "" {
+				continue
+			}
+			if _, ok := seen[sub]; !ok {
+				seen[sub] = struct{}{}
+				allowed = append(allowed, sub)
+			}
+		}
+		sort.Strings(allowed)
+		next[pubHex] = allowed
+	}
+
+	var sb strings.Builder
+	// 1. Remove peers that are no longer authorized.
+	var removed []string
+	for pubHex := range prev {
+		if _, ok := next[pubHex]; !ok {
+			removed = append(removed, pubHex)
+		}
+	}
+	sort.Strings(removed)
+	for _, pubHex := range removed {
+		sb.WriteString("public_key=" + pubHex + "\n")
+		sb.WriteString("remove=true\n")
+	}
+
+	// 2. Add new peers or update allowed_ips on existing peers without destroying sessions.
+	keys := make([]string, 0, len(next))
+	for pubHex := range next {
+		keys = append(keys, pubHex)
+	}
+	sort.Strings(keys)
+	for _, pubHex := range keys {
+		allowed := next[pubHex]
+		oldAllowed, existed := prev[pubHex]
+		if !existed {
+			sb.WriteString("public_key=" + pubHex + "\n")
+			sb.WriteString("endpoint=pg:" + pubHex + "\n")
+			sb.WriteString("replace_allowed_ips=true\n")
+			for _, cidr := range allowed {
+				sb.WriteString("allowed_ip=" + cidr + "\n")
+			}
+			sb.WriteString("persistent_keepalive_interval=25\n")
+		} else if !equalStringSlice(oldAllowed, allowed) {
+			sb.WriteString("public_key=" + pubHex + "\n")
+			sb.WriteString("replace_allowed_ips=true\n")
+			for _, cidr := range allowed {
+				sb.WriteString("allowed_ip=" + cidr + "\n")
+			}
+		}
+	}
+	return sb.String(), next
+}
+
+func equalStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) httpClient(timeout time.Duration) *http.Client {
@@ -1132,12 +1232,23 @@ func (e *Engine) runControlSession(ctx context.Context) (kicked bool, connected 
 		}
 	}()
 
+	// Detect silent half-open TCP drops (e.g. NAT/proxy resets) by extending a 75s read deadline
+	// on every incoming control message or server WebSocket Ping (sent every 25s).
+	const controlReadTimeout = 75 * time.Second
+	defaultPing := ws.PingHandler()
+	ws.SetPingHandler(func(appData string) error {
+		_ = ws.SetReadDeadline(time.Now().Add(controlReadTimeout))
+		return defaultPing(appData)
+	})
+	_ = ws.SetReadDeadline(time.Now().Add(controlReadTimeout))
+
 	for {
 		_, data, err := ws.ReadMessage()
 		if err != nil {
 			<-hbDone
 			return false, connected, err
 		}
+		_ = ws.SetReadDeadline(time.Now().Add(controlReadTimeout))
 		var env struct {
 			Type    string          `json:"type"`
 			Payload json.RawMessage `json:"payload"`

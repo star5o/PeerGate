@@ -79,6 +79,8 @@ type Server struct {
 	relayProbeObs      map[string]relayRuntime // relayID -> directly probed /health
 	relayProbeInFlight map[string]bool         // relayID -> background /health probe running
 	nodeTopoObs        map[string]nodeTopoObs  // nodeID -> live relay RTTs & jump-relay stats
+	peerDataPlaneObs   map[string]time.Time    // nodeID -> last time any online peer saw it alive on data plane
+	broadcastTimers    map[string]*time.Timer  // networkID -> coalesced BroadcastNetwork timer
 	upgrader           websocket.Upgrader
 }
 
@@ -391,6 +393,26 @@ func (s *Server) BroadcastNetwork(networkID string) {
 	}
 }
 
+// scheduleBroadcastNetwork coalesces rapid connect/disconnect/telemetry storms into a single
+// config_push per network after a short debounce window.
+func (s *Server) scheduleBroadcastNetwork(networkID string) {
+	s.mu.Lock()
+	if s.broadcastTimers == nil {
+		s.broadcastTimers = make(map[string]*time.Timer)
+	}
+	if _, exists := s.broadcastTimers[networkID]; exists {
+		s.mu.Unlock()
+		return
+	}
+	s.broadcastTimers[networkID] = time.AfterFunc(200*time.Millisecond, func() {
+		s.mu.Lock()
+		delete(s.broadcastTimers, networkID)
+		s.mu.Unlock()
+		s.BroadcastNetwork(networkID)
+	})
+	s.mu.Unlock()
+}
+
 func (s *Server) KickNode(nodeID, reason string) {
 	s.mu.Lock()
 	nc, ok := s.conns[nodeID]
@@ -408,6 +430,10 @@ func (s *Server) KickNode(nodeID, reason string) {
 // CloseAll closes all active node control WebSocket connections (used on graceful server shutdown).
 func (s *Server) CloseAll() {
 	s.mu.Lock()
+	for k, t := range s.broadcastTimers {
+		t.Stop()
+		delete(s.broadcastTimers, k)
+	}
 	conns := make([]*nodeConn, 0, len(s.conns))
 	for id, nc := range s.conns {
 		conns = append(conns, nc)
@@ -601,7 +627,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 
 	_ = s.store.SetNodeOnline(node.ID, true)
 	nc.sendJSON(protocol.WSMessage{Type: "config_push", Payload: bundle})
-	go s.BroadcastNetwork(node.NetworkID)
+	s.scheduleBroadcastNetwork(node.NetworkID)
 
 	// Writer goroutine.
 	done := make(chan struct{})
@@ -655,7 +681,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 				relaysChanged := s.recordNodeTopology(node.ID, hb)
 				changed, err := s.store.UpdateNodeHeartbeat(node.ID, hb)
 				if err == nil && (changed || relaysChanged) {
-					go s.BroadcastNetwork(node.NetworkID)
+					s.scheduleBroadcastNetwork(node.NetworkID)
 				}
 			}
 		case "flow_report":
@@ -679,7 +705,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.SetNodeOnline(node.ID, false)
 	}
 	s.mu.Unlock()
-	go s.BroadcastNetwork(node.NetworkID)
+	s.scheduleBroadcastNetwork(node.NetworkID)
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
@@ -689,6 +715,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		netID = networks[0].ID
 	}
 	nodes, _ := s.store.ListNodes(netID)
+	s.enrichNodesOnline(nodes)
 	rules, _ := s.store.ListACLRules(netID)
 	relays, _ := s.store.ListRelays()
 	writeJSON(w, http.StatusOK, s.buildOverviewData(netID, networks, nodes, rules, relays))
@@ -751,6 +778,7 @@ func (s *Server) handleConsoleSnapshot(w http.ResponseWriter, r *http.Request) {
 		netID = networks[0].ID
 	}
 	nodes, _ := s.store.ListNodes(netID)
+	s.enrichNodesOnline(nodes)
 	rules, _ := s.store.ListACLRules(netID)
 	standaloneRelays, _ := s.store.ListRelays()
 	enrichedRelays, _ := s.allRelaysEnriched(r, netID)
@@ -1010,6 +1038,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.enrichNodesOnline(nodes)
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
 }
 

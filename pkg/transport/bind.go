@@ -120,6 +120,7 @@ type peerState struct {
 	reachableRelays map[string]struct{} // relay IDs this peer is currently authenticated on (from control plane)
 	rxRelayID       string              // most recent relay ID we observed packets arriving from this peer on
 	rxRelaySeenUnix atomic.Int64        // UnixNano
+	lastRxUnix      atomic.Int64        // UnixNano of most recent real WG packet received via direct or relay
 
 	activePath     string
 	activePathAtom atomic.Value // stores string for lock-free reads
@@ -147,6 +148,16 @@ func (ps *peerState) loadActivePath() string {
 
 func (ps *peerState) isDirectFresh(nowNano int64) bool {
 	return ps.directAddr.IsValid() && nowNano-ps.directSeenUnix.Load() < int64(15*time.Second)
+}
+
+// isDataPlaneAlive reports whether this peer has proven live data-plane reachability recently
+// (either a fresh direct UDP probe/packet within 15s, or any direct/relayed WireGuard packet within 90s).
+func (ps *peerState) isDataPlaneAlive(nowNano int64) bool {
+	if ps.isDirectFresh(nowNano) {
+		return true
+	}
+	rx := ps.lastRxUnix.Load()
+	return rx > 0 && nowNano-rx < int64(90*time.Second)
 }
 
 type relayClient struct {
@@ -592,6 +603,7 @@ func (b *Bind) SnapshotPeerStates() ([]protocol.PeerPathState, string, float64, 
 			RTTMs:           ps.activeRTTMs,
 			DirectReachable: directOK,
 			DirectRTTMs:     ps.directRTTMs,
+			DataPlaneAlive:  ps.isDataPlaneAlive(nowNano),
 			TxBytes:         ps.txBytes.Load(),
 			RxBytes:         ps.rxBytes.Load(),
 			LastHandshake:   ps.lastHandshake,
@@ -1070,6 +1082,7 @@ func (b *Bind) directReadLoop(udpConn *net.UDPConn) {
 			ep = ps.selfEndpoint
 			ps.rxBytes.Add(uint64(n))
 			ps.directSeenUnix.Store(nowNano)
+			ps.lastRxUnix.Store(nowNano)
 			if ps.directAddr != addrPort || ((mode == protocol.ModeAuto || mode == protocol.ModeDirectOnly) && ps.activePath != protocol.PathDirect) {
 				needUpdate = true
 			}
@@ -1603,6 +1616,7 @@ func (rc *relayClient) deliverIncoming(frame []byte, viaWS bool) {
 		ep = ps.selfEndpoint
 		ps.rxBytes.Add(uint64(payloadLen))
 		ps.rxRelaySeenUnix.Store(nowNano)
+		ps.lastRxUnix.Store(nowNano)
 		if ps.rxRelayID != rc.info.ID || ps.activePath == "" || ps.activePath == protocol.PathNone {
 			needUpdate = true
 		}

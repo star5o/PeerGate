@@ -86,7 +86,46 @@ func (s *Server) recordNodeTopology(nodeID string, hb protocol.NodeHeartbeat) bo
 		obs.JumpStats = &cp
 	}
 	s.nodeTopoObs[nodeID] = obs
+
+	// Record data-plane liveness observed by this online node for its peers so nodes that
+	// temporarily drop public control-plane WS while remaining reachable on LAN aren't shown offline.
+	if len(hb.PeerStates) > 0 {
+		if s.peerDataPlaneObs == nil {
+			s.peerDataPlaneObs = make(map[string]time.Time)
+		}
+		for _, ps := range hb.PeerStates {
+			if ps.PeerNodeID != "" && (ps.DataPlaneAlive || ps.DirectReachable) {
+				s.peerDataPlaneObs[ps.PeerNodeID] = now
+			}
+		}
+	}
 	return !equalStringSlices(prev.ReachableRelays, obs.ReachableRelays)
+}
+
+// enrichNodesOnline promotes nodes that temporarily lost control-plane WS connectivity to
+// online in console views when another online peer recently proved data-plane reachability.
+func (s *Server) enrichNodesOnline(nodes []store.Node) {
+	if len(nodes) == 0 {
+		return
+	}
+	now := time.Now()
+	nowUnix := now.Unix()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.peerDataPlaneObs) == 0 {
+		return
+	}
+	for i := range nodes {
+		if nodes[i].Online || nodes[i].Disabled || !nodes[i].Approved {
+			continue
+		}
+		if nodes[i].ExpiresAt > 0 && nowUnix > nodes[i].ExpiresAt {
+			continue
+		}
+		if seen, ok := s.peerDataPlaneObs[nodes[i].ID]; ok && now.Sub(seen) < 90*time.Second {
+			nodes[i].Online = true
+		}
+	}
 }
 
 func equalStringSlices(a, b []string) bool {
@@ -125,21 +164,29 @@ func (s *Server) allRelaysEnriched(r *http.Request, networkID string) ([]RelayVi
 	jumpRelays, jumpNodes := s.store.SynthesizedJumpRelays(networkID)
 	s.mu.RLock()
 	for _, jr := range jumpRelays {
+		online := false
 		rv := RelayView{
 			RelayInfo: jr,
-			Online:    true,
 			Source:    "node-jump",
 		}
 		if jn, ok := jumpNodes[jr.ID]; ok {
+			online = jn.Online
 			rv.Version = jn.Version
 			if obs, ok := s.nodeTopoObs[jn.ID]; ok && obs.JumpStats != nil {
 				rv.ActivePeers = obs.JumpStats.ActivePeers
 				rv.RelayedBytes = obs.JumpStats.RelayedBytes
 			}
+			if !online {
+				if seen, ok := s.peerDataPlaneObs[jn.ID]; ok && time.Since(seen) < 90*time.Second {
+					online = true
+				}
+			}
 		}
 		if cObs, ok := s.relayClientObs[jr.ID]; ok && time.Since(cObs.LastSeen) < 90*time.Second {
 			rv.AvgRTTMs = cObs.AvgRTTMs
+			online = true
 		}
+		rv.Online = online
 		enriched = append(enriched, rv)
 	}
 	s.mu.RUnlock()
@@ -163,6 +210,7 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.enrichNodesOnline(nodes)
 	relays, err := s.allRelaysEnriched(r, netID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

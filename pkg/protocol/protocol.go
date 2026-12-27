@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the canonical PeerGate release version (overridden at build time via -ldflags -X).
-var Version = "0.3.5"
+var Version = "0.3.6"
 
 // Wire framing constants.
 // Magic "PG" (0x50, 0x47) is guaranteed disjoint from WireGuard packet type bytes (1..4).
@@ -423,6 +423,7 @@ type PeerPathState struct {
 	RTTMs           float64 `json:"rtt_ms"`
 	DirectReachable bool    `json:"direct_reachable,omitempty"`
 	DirectRTTMs     float64 `json:"direct_rtt_ms,omitempty"`
+	DataPlaneAlive  bool    `json:"data_plane_alive,omitempty"`
 	TxBytes         uint64  `json:"tx_bytes"`
 	RxBytes         uint64  `json:"rx_bytes"`
 	LastHandshake   int64   `json:"last_handshake"`

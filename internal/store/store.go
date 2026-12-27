@@ -1476,12 +1476,14 @@ func (s *Store) SetNodeOnline(nodeID string, online bool) error {
 		_, err := s.db.Exec(`UPDATE nodes SET online=1, last_seen=? WHERE id=?`, time.Now().Unix(), nodeID)
 		return err
 	}
-	_, err := s.db.Exec(`UPDATE nodes SET online=?, primary_path=?, relay_active=0, last_seen=? WHERE id=?`, v, path, time.Now().Unix(), nodeID)
+	// Preserve relay_active across transient control-plane disconnects so LAN jump-relays
+	// stay distributed without split-brain; clients independently probe relay liveness.
+	_, err := s.db.Exec(`UPDATE nodes SET online=?, primary_path=?, last_seen=? WHERE id=?`, v, path, time.Now().Unix(), nodeID)
 	return err
 }
 
 func (s *Store) ResetAllNodesOffline() {
-	_, _ = s.db.Exec(`UPDATE nodes SET online=0, primary_path='offline', relay_active=0`)
+	_, _ = s.db.Exec(`UPDATE nodes SET online=0, primary_path='offline'`)
 }
 
 // Pairwise Node-to-Node Route Policies (A <-> B)
@@ -1626,7 +1628,9 @@ func (s *Store) DeletePeerRoutePolicy(id string) (string, error) {
 	return netID, err
 }
 
-// SynthesizedJumpRelays returns RelayInfo descriptors for all online, active node jump-relays.
+// SynthesizedJumpRelays returns RelayInfo descriptors for all enabled, active node jump-relays.
+// Jump-relays remain distributed even if their host temporarily loses public control-plane WS
+// connectivity, so LAN peers keep relaying without split-brain; clients independently probe relay health.
 func (s *Store) SynthesizedJumpRelays(networkID string) ([]protocol.RelayInfo, map[string]Node) {
 	nodes, err := s.ListNodes(networkID)
 	if err != nil {
@@ -1636,7 +1640,7 @@ func (s *Store) SynthesizedJumpRelays(networkID string) ([]protocol.RelayInfo, m
 	byRelayID := map[string]Node{}
 	now := time.Now().Unix()
 	for _, n := range nodes {
-		if n.Disabled || !n.Approved || !n.Online || !n.RelayEnabled || !n.RelayActive || n.RelaySecret == "" || n.RelayCertSHA256 == "" {
+		if n.Disabled || !n.Approved || !n.RelayEnabled || !n.RelayActive || n.RelaySecret == "" || n.RelayCertSHA256 == "" {
 			continue
 		}
 		if n.ExpiresAt > 0 && now > n.ExpiresAt {

@@ -266,4 +266,45 @@ func TestPairwiseRoutePoliciesAndJumpRelayZeroTrust(t *testing.T) {
 			t.Fatalf("console snapshot missing key %q", key)
 		}
 	}
+
+	// Verify jump-relay stays synthesized even when the jumpbox temporarily loses control-plane WS,
+	// preventing split-brain LAN relay drops during public control-plane outages.
+	if err := st.SetNodeOnline(nodeC.ID, false); err != nil {
+		t.Fatalf("set nodeC offline: %v", err)
+	}
+	bOfflineJump, err := st.CompileNodeBundle(nodeA.ID)
+	if err != nil {
+		t.Fatalf("compile bundle with offline jumpbox: %v", err)
+	}
+	var stillHasJump bool
+	for _, r := range bOfflineJump.Relays {
+		if r.ID == jumpRelayID {
+			stillHasJump = true
+		}
+	}
+	if !stillHasJump {
+		t.Fatalf("expected active jump relay %s to remain distributed during control-plane outage, got %+v", jumpRelayID, bOfflineJump.Relays)
+	}
+
+	// Verify data-plane liveness reported by an online peer keeps a control-offline peer shown as online.
+	_ = st.SetNodeOnline(nodeB.ID, false)
+	srv.recordNodeTopology(nodeA.ID, protocol.NodeHeartbeat{
+		PeerStates: []protocol.PeerPathState{
+			{PeerNodeID: nodeB.ID, DataPlaneAlive: true, PathType: protocol.PathLANRelay},
+		},
+	})
+	listed, err := st.ListNodes("net-default")
+	if err != nil {
+		t.Fatalf("list nodes: %v", err)
+	}
+	srv.enrichNodesOnline(listed)
+	var bShownOnline bool
+	for _, n := range listed {
+		if n.ID == nodeB.ID {
+			bShownOnline = n.Online
+		}
+	}
+	if !bShownOnline {
+		t.Fatalf("expected nodeB to be shown online when peer reports DataPlaneAlive=true")
+	}
 }
