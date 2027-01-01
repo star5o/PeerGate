@@ -167,10 +167,12 @@ type Engine struct {
 	ifaceName         string
 
 	wgSyncMu       sync.Mutex
+	lifecycleMu    sync.Mutex
+	runGen         uint64
 	appliedWGPeers map[string][]string
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx             context.Context
+	cancel          context.CancelFunc
 	wgDev           *device.Device
 	bind            *transport.Bind
 	acl             *acl.Engine
@@ -180,6 +182,7 @@ type Engine struct {
 	jumpRelay       *jumpRelayRunner
 	upstreamProxy   *transport.UpstreamProxy
 	controlWakeCh   chan struct{}
+	refreshConfigCh chan struct{}
 	controlConn     *websocket.Conn
 }
 
@@ -215,11 +218,12 @@ func New(opts Options) *Engine {
 		upProxy, _ = transport.NewUpstreamProxy("off", "")
 	}
 	e := &Engine{
-		opts:          opts,
-		acl:           acl.NewEngine(),
-		jumpRelay:     newJumpRelayRunner(opts.Logf),
-		upstreamProxy: upProxy,
-		controlWakeCh: make(chan struct{}, 1),
+		opts:            opts,
+		acl:             acl.NewEngine(),
+		jumpRelay:       newJumpRelayRunner(opts.Logf),
+		upstreamProxy:   upProxy,
+		controlWakeCh:   make(chan struct{}, 1),
+		refreshConfigCh: make(chan struct{}, 1),
 	}
 	e.loadState()
 	if len(opts.AdvertiseRoutes) > 0 {
@@ -248,14 +252,44 @@ func (e *Engine) saveStateLocked() error {
 	if e.opts.StatePath == "" || e.opts.StatePath == ":memory:" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(e.opts.StatePath), 0o700); err != nil {
+	dir := filepath.Dir(e.opts.StatePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(e.state, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(e.opts.StatePath, b, 0o600)
+	// Atomic write via same-directory temp file + fsync + rename to prevent corrupt/empty state on crash.
+	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, e.opts.StatePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // SetCustomTUN allows injecting a platform TUN (such as Android VpnService fd) right before Start().
@@ -425,6 +459,9 @@ func (e *Engine) FetchConfig(ctx context.Context) (*protocol.NodeConfigBundle, e
 
 // Start brings up the WireGuard TUN device, PeerGateBind transport mux, in-process ACL, and control WS.
 func (e *Engine) Start(parentCtx context.Context) error {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+
 	e.mu.Lock()
 	if e.running {
 		e.mu.Unlock()
@@ -440,6 +477,8 @@ func (e *Engine) Start(parentCtx context.Context) error {
 		return err
 	}
 	customTUN := e.opts.CustomTUN
+	skipCfg := e.opts.SkipIfaceConfig
+	privKeyB64 := e.state.PrivateKey
 	mode := e.state.Mode
 	if mode == "" {
 		mode = protocol.ModeAuto
@@ -449,9 +488,8 @@ func (e *Engine) Start(parentCtx context.Context) error {
 	e.mu.Unlock()
 
 	var (
-		rawTUN    tun.Device
-		usStack   *userspace.Stack
-		skipCfg   = e.opts.SkipIfaceConfig
+		rawTUN  tun.Device
+		usStack *userspace.Stack
 	)
 	if customTUN != nil {
 		rawTUN = customTUN
@@ -515,6 +553,14 @@ func (e *Engine) Start(parentCtx context.Context) error {
 		DisableDirect: e.opts.DisableDirect,
 		DisableUDP:    e.opts.DisableUDP,
 		ProbeInterval: e.opts.ProbeInterval,
+		OnTicketExpired: func() {
+			if e.refreshConfigCh != nil {
+				select {
+				case e.refreshConfigCh <- struct{}{}:
+				default:
+				}
+			}
+		},
 	})
 	bind.SetMode(mode)
 	bind.SetPreferredRelay(prefRelay)
@@ -522,8 +568,11 @@ func (e *Engine) Start(parentCtx context.Context) error {
 	auditingTUN := NewAuditingTUN(rawTUN, e.acl, bind)
 	wgLogger := device.NewLogger(device.LogLevelError, "[peergate-wg] ")
 	wgDev := device.NewDevice(auditingTUN, bind, wgLogger)
+	// Keep WireGuard locked to our logical pg:<pubkey> endpoints so PeerGateBind owns all
+	// direct/relay path switching (prevents SetEndpointFromPacket from latching onto raw UDP IPs).
+	wgDev.DisableSomeRoamingForBrokenMobileSemantics()
 
-	privHex, err := protocol.KeyBase64ToHex(e.state.PrivateKey)
+	privHex, err := protocol.KeyBase64ToHex(privKeyB64)
 	if err != nil {
 		wgDev.Close()
 		return err
@@ -540,6 +589,8 @@ func (e *Engine) Start(parentCtx context.Context) error {
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	e.mu.Lock()
+	e.runGen++
+	gen := e.runGen
 	e.ctx = ctx
 	e.cancel = cancel
 	e.wgDev = wgDev
@@ -555,26 +606,34 @@ func (e *Engine) Start(parentCtx context.Context) error {
 
 	// Apply cached bundle immediately for instant offline resilience!
 	if cached != nil {
-		if err := e.applyBundle(cached); err != nil {
+		if err := e.applyBundleLocked(cached, gen); err != nil {
 			e.opts.Logf("apply cached bundle warning: %v", err)
 		}
 	}
 
-	go e.controlLoop(ctx)
+	go e.controlLoop(ctx, gen)
 	go e.gcLoop(ctx)
 	return nil
 }
 
 // Stop tears down the WireGuard tunnel and control-plane connection cleanly.
 func (e *Engine) Stop() {
+	e.stopIfGen(0)
+}
+
+func (e *Engine) stopIfGen(expectedGen uint64) {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+
 	e.mu.Lock()
-	if !e.running {
+	if !e.running || (expectedGen != 0 && e.runGen != expectedGen) {
 		e.mu.Unlock()
 		return
 	}
 	e.running = false
 	e.controlOnline = false
 	cancel := e.cancel
+	ctrlConn := e.controlConn
 	wgDev := e.wgDev
 	ifaceName := e.ifaceName
 	prevRoutes := e.appliedPeerRoutes
@@ -582,6 +641,7 @@ func (e *Engine) Stop() {
 	usStack := e.userspaceStack
 	manageHosts := e.shouldManageHostsLocked()
 	hostsPath := e.opts.HostsPath
+	e.controlConn = nil
 	e.wgDev = nil
 	e.bind = nil
 	e.tunDev = nil
@@ -593,14 +653,17 @@ func (e *Engine) Stop() {
 	e.appliedWGPeers = nil
 	e.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
+	if ctrlConn != nil {
+		_ = ctrlConn.Close()
+	}
 	if !skipCfg && len(prevRoutes) > 0 && ifaceName != "" {
 		_ = syncSubnetRoutes(ifaceName, "", prevRoutes, nil)
 	}
 	if !skipCfg && manageHosts {
 		_ = hosts.Remove(hostsPath)
-	}
-	if cancel != nil {
-		cancel()
 	}
 	if e.jumpRelay != nil {
 		e.jumpRelay.stop()
@@ -751,6 +814,7 @@ func (e *Engine) Status() StatusSnapshot {
 	lastErr := e.lastErr
 	bind := e.bind
 	usStack := e.userspaceStack
+	manageHosts := e.shouldManageHostsLocked()
 	e.mu.RUnlock()
 
 	snap := StatusSnapshot{
@@ -768,7 +832,7 @@ func (e *Engine) Status() StatusSnapshot {
 		PrimaryPath:      protocol.PathNone,
 		AdvertisedRoutes: append([]string{}, st.AdvertisedRoutes...),
 		ApprovedRoutes:   []string{},
-		ManageHosts:      e.shouldManageHostsLocked(),
+		ManageHosts:      manageHosts,
 		Userspace:        usStack != nil,
 		JumpRelayWanted:  st.JumpRelayWanted != nil && *st.JumpRelayWanted,
 		LastError:        lastErr,
@@ -874,8 +938,18 @@ func (e *Engine) Status() StatusSnapshot {
 	return snap
 }
 
-func (e *Engine) applyBundle(b *protocol.NodeConfigBundle) error {
+func (e *Engine) applyBundle(b *protocol.NodeConfigBundle, expectedGen uint64) error {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+	return e.applyBundleLocked(b, expectedGen)
+}
+
+func (e *Engine) applyBundleLocked(b *protocol.NodeConfigBundle, expectedGen uint64) error {
 	e.mu.Lock()
+	if !e.running || (expectedGen != 0 && e.runGen != expectedGen) {
+		e.mu.Unlock()
+		return nil
+	}
 	e.state.CachedBundle = b
 	e.state.NodeName = b.NodeName
 	_ = e.saveStateLocked()
@@ -1129,24 +1203,26 @@ func (e *Engine) SetUpstreamProxy(spec, filePath string, forceReconnect bool) er
 	return nil
 }
 
-func (e *Engine) controlLoop(ctx context.Context) {
+func (e *Engine) controlLoop(ctx context.Context, gen uint64) {
 	backoff := 1 * time.Second
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		kicked, connected, err := e.runControlSession(ctx)
+		kicked, connected, err := e.runControlSession(ctx, gen)
 		e.mu.Lock()
-		e.controlOnline = false
-		e.controlConn = nil
-		if err != nil && ctx.Err() == nil {
-			e.lastErr = err.Error()
+		if e.runGen == gen {
+			e.controlOnline = false
+			e.controlConn = nil
+			if err != nil && ctx.Err() == nil {
+				e.lastErr = err.Error()
+			}
 		}
 		e.mu.Unlock()
 
 		if kicked {
 			e.opts.Logf("kicked by control plane; stopping tunnel")
-			go e.Stop()
+			go e.stopIfGen(gen)
 			return
 		}
 		if connected {
@@ -1165,7 +1241,7 @@ func (e *Engine) controlLoop(ctx context.Context) {
 	}
 }
 
-func (e *Engine) runControlSession(ctx context.Context) (kicked bool, connected bool, err error) {
+func (e *Engine) runControlSession(ctx context.Context, gen uint64) (kicked bool, connected bool, err error) {
 	e.mu.RLock()
 	srvURL := e.state.ServerURL
 	tok := e.state.NodeToken
@@ -1195,9 +1271,19 @@ func (e *Engine) runControlSession(ctx context.Context) (kicked bool, connected 
 	if err != nil {
 		return false, false, err
 	}
-	defer ws.Close()
+
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	closeSession := func() {
+		sessCancel()
+		_ = ws.Close()
+	}
+	defer closeSession()
 
 	e.mu.Lock()
+	if e.runGen != gen || !e.running {
+		e.mu.Unlock()
+		return false, false, net.ErrClosed
+	}
 	e.controlOnline = true
 	e.controlConn = ws
 	e.lastErr = ""
@@ -1215,17 +1301,29 @@ func (e *Engine) runControlSession(ctx context.Context) (kicked bool, connected 
 	hbDone := make(chan struct{})
 	go func() {
 		defer close(hbDone)
-		e.sendTelemetry(sendJSON)
+		if err := e.sendTelemetry(sendJSON); err != nil {
+			closeSession()
+			return
+		}
 		ticker := time.NewTicker(e.opts.HeartbeatPeriod)
 		defer ticker.Stop()
+		var lastRefreshReq time.Time
 		for {
 			select {
-			case <-ctx.Done():
+			case <-sessCtx.Done():
 				_ = ws.Close()
 				return
+			case <-e.refreshConfigCh:
+				if time.Since(lastRefreshReq) >= 30*time.Second {
+					lastRefreshReq = time.Now()
+					if err := sendJSON(protocol.WSMessage{Type: "refresh_config"}); err != nil {
+						closeSession()
+						return
+					}
+				}
 			case <-ticker.C:
 				if err := e.sendTelemetry(sendJSON); err != nil {
-					_ = ws.Close()
+					closeSession()
 					return
 				}
 			}
@@ -1245,6 +1343,7 @@ func (e *Engine) runControlSession(ctx context.Context) (kicked bool, connected 
 	for {
 		_, data, err := ws.ReadMessage()
 		if err != nil {
+			closeSession()
 			<-hbDone
 			return false, connected, err
 		}
@@ -1260,7 +1359,7 @@ func (e *Engine) runControlSession(ctx context.Context) (kicked bool, connected 
 		case "config_push":
 			var bundle protocol.NodeConfigBundle
 			if json.Unmarshal(env.Payload, &bundle) == nil {
-				if err := e.applyBundle(&bundle); err != nil {
+				if err := e.applyBundle(&bundle, gen); err != nil {
 					e.opts.Logf("apply config_push error: %v", err)
 				}
 			}
@@ -1270,6 +1369,7 @@ func (e *Engine) runControlSession(ctx context.Context) (kicked bool, connected 
 			}
 			_ = json.Unmarshal(env.Payload, &kr)
 			e.setErr("kicked: " + kr.Reason)
+			closeSession()
 			<-hbDone
 			return true, connected, errors.New("kicked: " + kr.Reason)
 		}

@@ -99,16 +99,22 @@ type trackedFlow struct {
 	dstName      string
 	action       string // allowed | blocked
 	ruleName     string
-	pathTypeAtom atomic.Value // stores string
+	pathTypeAtom atomic.Value  // stores string
 	bytesTx      atomic.Uint64 // initiator -> target
 	bytesRx      atomic.Uint64 // target -> initiator
 	packets      atomic.Uint64
 	startedAt    time.Time
 	lastSeenUnix atomic.Int64 // UnixNano
+	established  atomic.Bool  // for TCP: true once ACK/response observed (unestablished SYNs expire fast)
 	closing      atomic.Bool  // true once a TCP FIN has been observed
 	active       bool
 	outbound     bool // initiated by local node
 }
+
+const (
+	maxOutboundFlows = 4096
+	maxInboundFlows  = 8192
+)
 
 func newTrackedFlow(key connKey, srcNodeID, srcName, dstNodeID, dstName, action, ruleName, pathType string, bytesTx uint64, now time.Time, active, outbound bool) *trackedFlow {
 	fl := &trackedFlow{
@@ -296,6 +302,9 @@ func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, strin
 			outFl.packets.Add(1)
 			outFl.lastSeenUnix.Store(e.nowFn().UnixNano())
 			outFl.setPath(pathType)
+			if meta.Protocol == "tcp" && !outFl.established.Load() {
+				outFl.established.Store(true)
+			}
 			if isFIN {
 				outFl.closing.Store(true)
 			}
@@ -307,6 +316,9 @@ func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, strin
 			inFl.packets.Add(1)
 			inFl.lastSeenUnix.Store(e.nowFn().UnixNano())
 			inFl.setPath(pathType)
+			if meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagACK != 0) && !inFl.established.Load() {
+				inFl.established.Store(true)
+			}
 			if isFIN {
 				inFl.closing.Store(true)
 			}
@@ -329,6 +341,9 @@ func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, strin
 		outFl.packets.Add(1)
 		outFl.lastSeenUnix.Store(nowNano)
 		outFl.setPath(pathType)
+		if meta.Protocol == "tcp" {
+			outFl.established.Store(true)
+		}
 		if isFIN {
 			outFl.closing.Store(true)
 		}
@@ -346,6 +361,9 @@ func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, strin
 		inFl.packets.Add(1)
 		inFl.lastSeenUnix.Store(nowNano)
 		inFl.setPath(pathType)
+		if meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagACK != 0) {
+			inFl.established.Store(true)
+		}
 		if isFIN {
 			inFl.closing.Store(true)
 		}
@@ -365,7 +383,13 @@ func (e *Engine) CheckInboundMeta(meta PacketMeta, pathType string) (bool, strin
 		dstName = fmt.Sprintf("%s -> %s", e.localName, meta.DstIP.String())
 	}
 	if allowed {
+		if len(e.inboundFlows) >= maxInboundFlows {
+			e.evictFlowTableLocked(e.inboundFlows, now)
+		}
 		fl := newTrackedFlow(key, srcMeta.NodeID, srcMeta.Name, e.localNodeID, dstName, "allowed", ruleName, pathType, uint64(meta.Length), now, true, false)
+		if meta.Protocol != "tcp" || (meta.TCPFlags&tcpFlagACK != 0 && meta.TCPFlags&tcpFlagSYN == 0) {
+			fl.established.Store(true)
+		}
 		e.inboundFlows[key] = fl
 		return true, ruleName
 	}
@@ -419,35 +443,44 @@ func (e *Engine) TrackOutboundMeta(meta PacketMeta, pathType string) {
 		dstPort: meta.DstPort,
 	}
 
+	isRST := meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagRST != 0)
 	isFIN := meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagFIN != 0)
 
 	// Fast path: established flow under RLock only.
-	e.mu.RLock()
-	if inFl, exists := e.inboundFlows[revKey]; exists {
-		inFl.bytesRx.Add(uint64(meta.Length))
-		inFl.packets.Add(1)
-		inFl.lastSeenUnix.Store(e.nowFn().UnixNano())
-		inFl.setPath(pathType)
-		if isFIN {
-			inFl.closing.Store(true)
+	if !isRST {
+		e.mu.RLock()
+		if inFl, exists := e.inboundFlows[revKey]; exists {
+			inFl.bytesRx.Add(uint64(meta.Length))
+			inFl.packets.Add(1)
+			inFl.lastSeenUnix.Store(e.nowFn().UnixNano())
+			inFl.setPath(pathType)
+			if meta.Protocol == "tcp" && !inFl.established.Load() {
+				inFl.established.Store(true)
+			}
+			if isFIN {
+				inFl.closing.Store(true)
+			}
+			e.mu.RUnlock()
+			return
+		}
+		if outFl, exists := e.outboundFlows[key]; exists {
+			outFl.bytesTx.Add(uint64(meta.Length))
+			outFl.packets.Add(1)
+			outFl.lastSeenUnix.Store(e.nowFn().UnixNano())
+			outFl.setPath(pathType)
+			if meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagACK != 0) && !outFl.established.Load() {
+				outFl.established.Store(true)
+			}
+			if isFIN {
+				outFl.closing.Store(true)
+			}
+			e.mu.RUnlock()
+			return
 		}
 		e.mu.RUnlock()
-		return
 	}
-	if outFl, exists := e.outboundFlows[key]; exists {
-		outFl.bytesTx.Add(uint64(meta.Length))
-		outFl.packets.Add(1)
-		outFl.lastSeenUnix.Store(e.nowFn().UnixNano())
-		outFl.setPath(pathType)
-		if isFIN {
-			outFl.closing.Store(true)
-		}
-		e.mu.RUnlock()
-		return
-	}
-	e.mu.RUnlock()
 
-	// Slow path: new outbound flow.
+	// Slow path: new outbound flow or TCP RST eviction.
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.nowFn()
@@ -458,8 +491,16 @@ func (e *Engine) TrackOutboundMeta(meta PacketMeta, pathType string) {
 		inFl.packets.Add(1)
 		inFl.lastSeenUnix.Store(nowNano)
 		inFl.setPath(pathType)
+		if meta.Protocol == "tcp" {
+			inFl.established.Store(true)
+		}
 		if isFIN {
 			inFl.closing.Store(true)
+		}
+		if isRST {
+			inFl.active = false
+			e.appendClosedLocked(e.toEventLocked(inFl))
+			delete(e.inboundFlows, revKey)
 		}
 		return
 	}
@@ -468,14 +509,82 @@ func (e *Engine) TrackOutboundMeta(meta PacketMeta, pathType string) {
 		outFl.packets.Add(1)
 		outFl.lastSeenUnix.Store(nowNano)
 		outFl.setPath(pathType)
+		if meta.Protocol == "tcp" && (meta.TCPFlags&tcpFlagACK != 0) {
+			outFl.established.Store(true)
+		}
 		if isFIN {
 			outFl.closing.Store(true)
 		}
+		if isRST {
+			outFl.active = false
+			e.appendClosedLocked(e.toEventLocked(outFl))
+			delete(e.outboundFlows, key)
+		}
 		return
 	}
-	if len(e.outboundFlows) < 4096 {
-		dstMeta := e.lookupPeerLocked(meta.DstIP)
-		e.outboundFlows[key] = newTrackedFlow(key, e.localNodeID, e.localName, dstMeta.NodeID, dstMeta.Name, "allowed", "outbound", pathType, uint64(meta.Length), now, true, true)
+	if isRST {
+		return
+	}
+	if len(e.outboundFlows) >= maxOutboundFlows {
+		e.evictFlowTableLocked(e.outboundFlows, now)
+	}
+	dstMeta := e.lookupPeerLocked(meta.DstIP)
+	fl := newTrackedFlow(key, e.localNodeID, e.localName, dstMeta.NodeID, dstMeta.Name, "allowed", "outbound", pathType, uint64(meta.Length), now, true, true)
+	if meta.Protocol != "tcp" || (meta.TCPFlags&tcpFlagACK != 0 && meta.TCPFlags&tcpFlagSYN == 0) {
+		fl.established.Store(true)
+	}
+	e.outboundFlows[key] = fl
+}
+
+// evictFlowTableLocked reclaims expired/closing/unestablished entries first (never evicting
+// established long-lived TCP while unestablished/closing/UDP entries exist), or the oldest entry
+// if all entries are established, so new legitimate connections never silently lose return packets.
+func (e *Engine) evictFlowTableLocked(tbl map[connKey]*trackedFlow, now time.Time) {
+	shortCutoff := now.Add(-60 * time.Second).UnixNano()
+	evicted := 0
+	var oldestShortKey connKey
+	var oldestShortFl *trackedFlow
+	var oldestShortSeen int64
+	var oldestAnyKey connKey
+	var oldestAnyFl *trackedFlow
+	var oldestAnySeen int64
+
+	for k, fl := range tbl {
+		seen := fl.lastSeenUnix.Load()
+		isShortLived := fl.key.proto != "tcp" || fl.closing.Load() || !fl.established.Load()
+		if isShortLived {
+			if seen < shortCutoff {
+				fl.active = false
+				e.appendClosedLocked(e.toEventLocked(fl))
+				delete(tbl, k)
+				evicted++
+				continue
+			}
+			if oldestShortFl == nil || seen < oldestShortSeen {
+				oldestShortKey = k
+				oldestShortFl = fl
+				oldestShortSeen = seen
+			}
+		}
+		if oldestAnyFl == nil || seen < oldestAnySeen {
+			oldestAnyKey = k
+			oldestAnyFl = fl
+			oldestAnySeen = seen
+		}
+	}
+	if evicted > 0 {
+		return
+	}
+	if oldestShortFl != nil {
+		oldestShortFl.active = false
+		e.appendClosedLocked(e.toEventLocked(oldestShortFl))
+		delete(tbl, oldestShortKey)
+		return
+	}
+	if oldestAnyFl != nil {
+		oldestAnyFl.active = false
+		e.appendClosedLocked(e.toEventLocked(oldestAnyFl))
+		delete(tbl, oldestAnyKey)
 	}
 }
 
@@ -486,7 +595,7 @@ func (e *Engine) GC(idleTimeout time.Duration) {
 
 // GCByProtocol expires idle flows using a longer idle window for established TCP
 // connections (so idle SSH/TCP keepalives are not dropped as unsolicited inbound)
-// while expiring closing (FIN-seen) TCP, UDP, and ICMP flows after otherIdleTimeout.
+// while expiring closing (FIN-seen), unestablished (SYN-only) TCP, UDP, and ICMP flows after otherIdleTimeout.
 func (e *Engine) GCByProtocol(tcpIdleTimeout, otherIdleTimeout time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -495,7 +604,7 @@ func (e *Engine) GCByProtocol(tcpIdleTimeout, otherIdleTimeout time.Duration) {
 	otherCutoffNano := now.Add(-otherIdleTimeout).UnixNano()
 	for k, fl := range e.inboundFlows {
 		cutoff := otherCutoffNano
-		if fl.key.proto == "tcp" && !fl.closing.Load() {
+		if fl.key.proto == "tcp" && fl.established.Load() && !fl.closing.Load() {
 			cutoff = tcpCutoffNano
 		}
 		if fl.lastSeenUnix.Load() < cutoff {
@@ -506,7 +615,7 @@ func (e *Engine) GCByProtocol(tcpIdleTimeout, otherIdleTimeout time.Duration) {
 	}
 	for k, fl := range e.outboundFlows {
 		cutoff := otherCutoffNano
-		if fl.key.proto == "tcp" && !fl.closing.Load() {
+		if fl.key.proto == "tcp" && fl.established.Load() && !fl.closing.Load() {
 			cutoff = tcpCutoffNano
 		}
 		if fl.lastSeenUnix.Load() < cutoff {
@@ -520,25 +629,101 @@ func (e *Engine) GCByProtocol(tcpIdleTimeout, otherIdleTimeout time.Duration) {
 // SnapshotFlows returns active inbound/outbound flows plus blocked & recently closed events.
 // When drainReported is true, closed and blocked event buffers are cleared after capture.
 func (e *Engine) SnapshotFlows(drainReported bool) []protocol.FlowEvent {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	type flowCopy struct {
+		key       connKey
+		srcNodeID string
+		srcName   string
+		dstNodeID string
+		dstName   string
+		action    string
+		ruleName  string
+		pathType  string
+		bytesTx   uint64
+		bytesRx   uint64
+		packets   uint64
+		startedAt int64
+		lastSeen  int64
+		active    bool
+	}
+	copyFlow := func(fl *trackedFlow) flowCopy {
+		return flowCopy{
+			key:       fl.key,
+			srcNodeID: fl.srcNodeID,
+			srcName:   fl.srcName,
+			dstNodeID: fl.dstNodeID,
+			dstName:   fl.dstName,
+			action:    fl.action,
+			ruleName:  fl.ruleName,
+			pathType:  fl.getPath(),
+			bytesTx:   fl.bytesTx.Load(),
+			bytesRx:   fl.bytesRx.Load(),
+			packets:   fl.packets.Load(),
+			startedAt: fl.startedAt.Unix(),
+			lastSeen:  fl.lastSeenUnix.Load() / int64(time.Second),
+			active:    fl.active,
+		}
+	}
 
-	events := make([]protocol.FlowEvent, 0, len(e.inboundFlows)+len(e.outboundFlows)+len(e.blockedEvents)+len(e.closedFlows))
-	for _, fl := range e.inboundFlows {
-		events = append(events, e.toEventLocked(fl))
-	}
-	for _, fl := range e.outboundFlows {
-		events = append(events, e.toEventLocked(fl))
-	}
-	for _, fl := range e.blockedEvents {
-		events = append(events, e.toEventLocked(fl))
-	}
-	events = append(events, e.closedFlows...)
-
+	var copies []flowCopy
+	var closed []protocol.FlowEvent
 	if drainReported {
+		e.mu.Lock()
+		copies = make([]flowCopy, 0, len(e.inboundFlows)+len(e.outboundFlows)+len(e.blockedEvents))
+		for _, fl := range e.inboundFlows {
+			copies = append(copies, copyFlow(fl))
+		}
+		for _, fl := range e.outboundFlows {
+			copies = append(copies, copyFlow(fl))
+		}
+		for _, fl := range e.blockedEvents {
+			copies = append(copies, copyFlow(fl))
+		}
+		closed = append([]protocol.FlowEvent(nil), e.closedFlows...)
 		clear(e.blockedEvents)
 		e.closedFlows = e.closedFlows[:0]
+		e.mu.Unlock()
+	} else {
+		e.mu.RLock()
+		copies = make([]flowCopy, 0, len(e.inboundFlows)+len(e.outboundFlows)+len(e.blockedEvents))
+		for _, fl := range e.inboundFlows {
+			copies = append(copies, copyFlow(fl))
+		}
+		for _, fl := range e.outboundFlows {
+			copies = append(copies, copyFlow(fl))
+		}
+		for _, fl := range e.blockedEvents {
+			copies = append(copies, copyFlow(fl))
+		}
+		closed = append([]protocol.FlowEvent(nil), e.closedFlows...)
+		e.mu.RUnlock()
 	}
+
+	// Format FlowKey strings outside the lock so packet-path RLock is not blocked.
+	events := make([]protocol.FlowEvent, 0, len(copies)+len(closed))
+	for _, c := range copies {
+		events = append(events, protocol.FlowEvent{
+			FlowKey: fmt.Sprintf("%s:%d->%s:%d/%s/%s/%d",
+				c.key.srcIP, c.key.srcPort, c.key.dstIP, c.key.dstPort, c.key.proto, c.action, c.startedAt),
+			SrcNodeID: c.srcNodeID,
+			SrcName:   c.srcName,
+			SrcIP:     c.key.srcIP.String(),
+			DstNodeID: c.dstNodeID,
+			DstName:   c.dstName,
+			DstIP:     c.key.dstIP.String(),
+			Protocol:  c.key.proto,
+			DstPort:   c.key.dstPort,
+			Action:    c.action,
+			RuleName:  c.ruleName,
+			PathType:  c.pathType,
+			BytesTx:   c.bytesTx,
+			BytesRx:   c.bytesRx,
+			Packets:   c.packets,
+			StartedAt: c.startedAt,
+			LastSeen:  c.lastSeen,
+			Active:    c.active,
+		})
+	}
+	events = append(events, closed...)
 	return events
 }
 

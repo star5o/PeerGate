@@ -1,9 +1,11 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -306,5 +308,49 @@ func TestPairwiseRoutePoliciesAndJumpRelayZeroTrust(t *testing.T) {
 	}
 	if !bShownOnline {
 		t.Fatalf("expected nodeB to be shown online when peer reports DataPlaneAlive=true")
+	}
+
+	// Verify P0-03: after nodeB's topology observation goes stale (>90s), injectPeerReachableRelays
+	// omits it, AND re-reporting the identical relay list MUST return true so control plane broadcasts!
+	srv.mu.Lock()
+	obs := srv.nodeTopoObs[nodeB.ID]
+	obs.ReachableRelays = []string{"relay-edge"}
+	obs.UpdatedAt = time.Now().Add(-95 * time.Second)
+	srv.nodeTopoObs[nodeB.ID] = obs
+	srv.mu.Unlock()
+
+	bStale, err := srv.compileNodeBundle(nodeA.ID)
+	if err != nil {
+		t.Fatalf("compile bundle with stale obs: %v", err)
+	}
+	for _, p := range bStale.Peers {
+		if p.NodeID == nodeB.ID && len(p.ReachableRelays) != 0 {
+			t.Fatalf("expected stale ReachableRelays omitted, got %v", p.ReachableRelays)
+		}
+	}
+	if !srv.recordNodeTopology(nodeB.ID, protocol.NodeHeartbeat{
+		RelayRTTMs: map[string]float64{"relay-edge": 25.0},
+	}) {
+		t.Fatal("expected recordNodeTopology to return true when recovering from stale (>90s) observation with identical relay set")
+	}
+}
+
+func TestProbeRelayHealthClosesConnections(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"0.3.7","active_peers":2,"relayed_bytes":1024}`))
+	}))
+	defer srv.Close()
+
+	wssURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/relay"
+	for i := 0; i < 20; i++ {
+		rt := probeRelayHealth(context.Background(), protocol.RelayInfo{
+			ID:      "r-probe",
+			WSSURL:  wssURL,
+			Enabled: true,
+		})
+		if !rt.Online || rt.Version != "0.3.7" || rt.ActivePeers != 2 {
+			t.Fatalf("unexpected probe result: %+v", rt)
+		}
 	}
 }

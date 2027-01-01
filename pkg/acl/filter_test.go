@@ -113,17 +113,25 @@ func TestGCByProtocolLongLivedTCPAndClosingFIN(t *testing.T) {
 	// Visitor node denies all unsolicited inbound by default.
 	eng.UpdatePolicy("n-visitor", "visitor", "10.8.0.18", "deny", nil, peers)
 
-	// 1. Visitor initiates outbound TCP (ephemeral 41463 -> srv:22) and UDP (55000 -> srv:53).
+	// 1. Visitor initiates outbound TCP (ephemeral 41463 -> srv:22) and completes handshake (SYN-ACK),
+	// plus an unestablished SYN-only TCP flow (41464 -> srv:22) and UDP (55000 -> srv:53).
 	eng.TrackOutbound(makeIPv4TCP("10.8.0.18", "10.8.0.14", 41463, 22, tcpFlagSYN), protocol.PathLANRelay)
+	if ok, _ := eng.CheckInbound(makeIPv4TCP("10.8.0.14", "10.8.0.18", 22, 41463, tcpFlagSYN|tcpFlagACK), protocol.PathLANRelay); !ok {
+		t.Fatal("expected SYN-ACK for outbound TCP flow to be allowed")
+	}
+	eng.TrackOutbound(makeIPv4TCP("10.8.0.18", "10.8.0.14", 41464, 22, tcpFlagSYN), protocol.PathLANRelay)
 	eng.TrackOutbound(makeIPv4UDP("10.8.0.18", "10.8.0.14", 55000, 53), protocol.PathLANRelay)
 
 	// 2. Advance 2 hours (Linux default tcp_keepalive_time) and run GC.
 	now = now.Add(2 * time.Hour)
 	eng.GCByProtocol(3*time.Hour, 90*time.Second)
 
-	// UDP flow must have expired (return UDP packet blocked).
+	// UDP flow and unestablished SYN-only flow must have expired.
 	if ok, rule := eng.CheckInbound(makeIPv4UDP("10.8.0.14", "10.8.0.18", 53, 55000), protocol.PathLANRelay); ok || rule != "default-deny" {
 		t.Fatalf("expected expired UDP flow to be blocked, got ok=%v rule=%q", ok, rule)
+	}
+	if ok, rule := eng.CheckInbound(makeIPv4TCP("10.8.0.14", "10.8.0.18", 22, 41464, tcpFlagACK), protocol.PathLANRelay); ok || rule != "default-deny" {
+		t.Fatalf("expected unestablished SYN-only TCP flow to expire after 90s, got ok=%v rule=%q", ok, rule)
 	}
 
 	// Established TCP flow must still accept server-side TCP keepalive/ACK return packet!
@@ -143,10 +151,38 @@ func TestGCByProtocolLongLivedTCPAndClosingFIN(t *testing.T) {
 
 	// 4. Fresh established TCP flow idle past 3h should expire cleanly.
 	eng.TrackOutbound(makeIPv4TCP("10.8.0.18", "10.8.0.14", 43686, 22, tcpFlagSYN), protocol.PathLANRelay)
+	_, _ = eng.CheckInbound(makeIPv4TCP("10.8.0.14", "10.8.0.18", 22, 43686, tcpFlagSYN|tcpFlagACK), protocol.PathLANRelay)
 	now = now.Add(3*time.Hour + time.Minute)
 	eng.GCByProtocol(3*time.Hour, 90*time.Second)
 	if ok, rule := eng.CheckInbound(makeIPv4TCP("10.8.0.14", "10.8.0.18", 22, 43686, tcpFlagACK), protocol.PathLANRelay); ok || rule != "default-deny" {
 		t.Fatalf("expected TCP flow idle >3h to expire, got ok=%v rule=%q", ok, rule)
+	}
+}
+
+func TestOutboundFlowTableCapEvictsOldFlowsSoNewSYNACKPasses(t *testing.T) {
+	eng := NewEngine()
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	eng.nowFn = func() time.Time { return now }
+
+	peers := []protocol.PeerInfo{{NodeID: "n-srv", Name: "srv", OverlayIP: "10.8.0.14"}}
+	eng.UpdatePolicy("n-visitor", "visitor", "10.8.0.18", "deny", nil, peers)
+
+	// Fill beyond maxOutboundFlows (4096).
+	for i := 0; i < maxOutboundFlows+100; i++ {
+		now = now.Add(time.Millisecond)
+		eng.TrackOutbound(makeIPv4TCP("10.8.0.18", "10.8.0.14", uint16(10000+i), 443, tcpFlagSYN), protocol.PathRelayUDP)
+	}
+
+	// Flow #4195's return SYN-ACK MUST be allowed (not silently dropped due to full table).
+	newestPort := uint16(10000 + maxOutboundFlows + 99)
+	if ok, rule := eng.CheckInbound(makeIPv4TCP("10.8.0.14", "10.8.0.18", 443, newestPort, tcpFlagSYN|tcpFlagACK), protocol.PathRelayUDP); !ok || rule != "established-outbound" {
+		t.Fatalf("expected newest flow past 4096 cap to accept SYN-ACK, got ok=%v rule=%q", ok, rule)
+	}
+
+	// Outbound RST must immediately evict the tracked flow.
+	eng.TrackOutbound(makeIPv4TCP("10.8.0.18", "10.8.0.14", newestPort, 443, tcpFlagRST), protocol.PathRelayUDP)
+	if ok, rule := eng.CheckInbound(makeIPv4TCP("10.8.0.14", "10.8.0.18", 443, newestPort, tcpFlagACK), protocol.PathRelayUDP); ok || rule != "default-deny" {
+		t.Fatalf("expected flow evicted after outbound RST, got ok=%v rule=%q", ok, rule)
 	}
 }
 

@@ -105,6 +105,16 @@ type incomingPacket struct {
 	ep     conn.Endpoint
 }
 
+type rxRelayObs struct {
+	relayID  string
+	seenNano int64
+}
+
+type pendingProbe struct {
+	pub    [32]byte
+	sentAt time.Time
+}
+
 type peerState struct {
 	nodeID          string
 	overlayIP       string
@@ -112,15 +122,17 @@ type peerState struct {
 	pubB64          string
 	selfEndpoint    *PeerEndpoint
 	directEndpoints []string
+	probeCandidates []netip.AddrPort // candidate NAT addresses learned from incoming pings (unverified until Pong)
 	directAddr      netip.AddrPort
 	directSeenUnix  atomic.Int64 // UnixNano
 	directRTTMs     float64
-	routeMode       string              // optional pairwise policy: direct | relay | relay-fallback
-	routeRelayID    string              // optional pinned relay ID for this peer
-	reachableRelays map[string]struct{} // relay IDs this peer is currently authenticated on (from control plane)
-	rxRelayID       string              // most recent relay ID we observed packets arriving from this peer on
-	rxRelaySeenUnix atomic.Int64        // UnixNano
-	lastRxUnix      atomic.Int64        // UnixNano of most recent real WG packet received via direct or relay
+	routeMode       string                      // optional pairwise policy: direct | relay | relay-fallback
+	routeRelayID    string                      // optional pinned relay ID for this peer
+	reachableRelays   map[string]struct{}        // relay IDs this peer is currently authenticated on (from control plane)
+	rxRelay           atomic.Pointer[rxRelayObs] // most recent relay ID + timestamp observed arriving from this peer
+	upgradeTargetID   string                     // higher-ranked relay we are actively upgrading toward (guarded by Bind.mu)
+	upgradeGraceUntil atomic.Int64               // UnixNano until which lower-ranked in-flight rx packets cannot hijack rxRelay
+	lastRxUnix        atomic.Int64               // UnixNano of most recent real WG packet received via direct or relay
 
 	activePath     string
 	activePathAtom atomic.Value // stores string for lock-free reads
@@ -160,19 +172,66 @@ func (ps *peerState) isDataPlaneAlive(nowNano int64) bool {
 	return rx > 0 && nowNano-rx < int64(90*time.Second)
 }
 
+type wsSession struct {
+	conn     *websocket.Conn
+	sendCh   chan []byte
+	stopCh   chan struct{}
+	stopOnce sync.Once
+}
+
+func newWSSession(conn *websocket.Conn) *wsSession {
+	return &wsSession{
+		conn:   conn,
+		sendCh: make(chan []byte, 2048),
+		stopCh: make(chan struct{}),
+	}
+}
+
+func (s *wsSession) stop() {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+		_ = s.conn.Close()
+	})
+}
+
+func (s *wsSession) isStopped() bool {
+	select {
+	case <-s.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *wsSession) trySend(frame []byte) error {
+	select {
+	case <-s.stopCh:
+		return errors.New("relay WSS closed")
+	default:
+	}
+	select {
+	case <-s.stopCh:
+		return errors.New("relay WSS closed")
+	case s.sendCh <- frame:
+		return nil
+	default:
+		return errors.New("relay WSS send buffer full")
+	}
+}
+
 type relayClient struct {
 	info   protocol.RelayInfo
 	bind   *Bind
+	ctx    context.Context
 	cancel context.CancelFunc
 	wakeCh chan struct{}
 
-	mu         sync.RWMutex
-	udpConn    *net.UDPConn
-	udpAuthed  bool
-	udpSeen    time.Time
-	udpRTTMs   float64
-	wsConn     *websocket.Conn
-	wsSendCh   chan []byte
+	mu            sync.RWMutex
+	udpConn       *net.UDPConn
+	udpAuthed     bool
+	udpSeen       time.Time
+	udpRTTMs      float64
+	wsSess        *wsSession
 	wsAuthed      bool
 	wsSeen        time.Time
 	wsRTTMs       float64
@@ -182,12 +241,14 @@ type relayClient struct {
 
 // Options tunes PeerGateBind behavior (including test toggles for simulating network restrictions).
 type Options struct {
-	DirectPort    uint16
-	Protector     SocketProtector
-	UpstreamProxy *UpstreamProxy
-	DisableDirect bool
-	DisableUDP    bool
-	ProbeInterval time.Duration
+	DirectPort      uint16
+	Protector       SocketProtector
+	UpstreamProxy   *UpstreamProxy
+	DisableDirect   bool
+	DisableUDP      bool
+	ProbeInterval   time.Duration
+	UDPReadTimeout  time.Duration // optional override for UDP relay session read timeout (default 30s)
+	OnTicketExpired func()        // optional callback when relay requests reauth and ticket is near/past expiry
 }
 
 // Bind implements wireguard-go's conn.Bind with strict 4-tier routing:
@@ -196,11 +257,11 @@ type Bind struct {
 	localPub [32]byte
 	opts     Options
 
-	mu          sync.RWMutex
-	opened      bool
-	closed      bool
-	ctx         context.Context
-	cancel      context.CancelFunc
+	mu               sync.RWMutex
+	opened           bool
+	closed           bool
+	ctx              context.Context
+	cancel           context.CancelFunc
 	mode             string // auto | direct | relay | fallback
 	preferredRelayID string // optional pinned relay ID when mode == relay
 	ticket           protocol.RelayTicket
@@ -212,8 +273,9 @@ type Bind struct {
 	ipAddrToPeer     map[netip.Addr]*peerState
 	addrToPeer       map[netip.AddrPort]*peerState
 	relays           map[string]*relayClient
+	relayInfos       map[string]protocol.RelayInfo
 	relayOrder       []string
-	pendingPing      map[uint64]time.Time
+	pendingPing      map[uint64]pendingProbe
 
 	incomingCh chan incomingPacket
 	txTotal    atomic.Uint64
@@ -234,7 +296,8 @@ func NewBind(localPub [32]byte, opts Options) *Bind {
 		ipAddrToPeer: make(map[netip.Addr]*peerState),
 		addrToPeer:   make(map[netip.AddrPort]*peerState),
 		relays:       make(map[string]*relayClient),
-		pendingPing:  make(map[uint64]time.Time),
+		relayInfos:   make(map[string]protocol.RelayInfo),
+		pendingPing:  make(map[uint64]pendingProbe),
 		incomingCh:   make(chan incomingPacket, 4096),
 	}
 }
@@ -289,12 +352,35 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	b.actualPort = uint16(udpConn.LocalAddr().(*net.UDPAddr).Port)
 	b.opened = true
 
-	go b.directReadLoop(udpConn)
+	go b.directReadLoop(b.ctx, udpConn)
 	go b.probeLoop(b.ctx)
 
-	// Start any relays that were configured prior to Open().
-	for _, rc := range b.relays {
-		go rc.run(b.ctx)
+	// Always recreate fresh relayClient instances on Open (handles WireGuard Close/Open cycles cleanly).
+	freshRelays := make(map[string]*relayClient, len(b.relayOrder))
+	toStart := make([]*relayClient, 0, len(b.relayOrder))
+	for _, id := range b.relayOrder {
+		info, ok := b.relayInfos[id]
+		if !ok {
+			if prev, exists := b.relays[id]; exists {
+				info = prev.info
+			} else {
+				continue
+			}
+		}
+		rcCtx, rcCancel := context.WithCancel(b.ctx)
+		rc := &relayClient{
+			info:   info,
+			bind:   b,
+			ctx:    rcCtx,
+			cancel: rcCancel,
+			wakeCh: make(chan struct{}, 1),
+		}
+		freshRelays[id] = rc
+		toStart = append(toStart, rc)
+	}
+	b.relays = freshRelays
+	for _, rc := range toStart {
+		go rc.run()
 	}
 
 	openCtx := b.ctx
@@ -466,7 +552,30 @@ func (b *Bind) ApplyConfig(peers []protocol.PeerInfo, relays []protocol.RelayInf
 					rr[rid] = struct{}{}
 				}
 			}
+			prevRR := ps.reachableRelays
 			ps.reachableRelays = rr
+			// If the peer just gained a locally-healthy relay that strictly outranks our current
+			// rxRelay (e.g. peer returned to office LAN jump-relay while traffic was on relay-bj),
+			// clear rxRelay stickiness so the next packet upgrades immediately.
+			if obs := ps.rxRelay.Load(); obs != nil && obs.relayID != "" {
+				if oldRC, hasOld := b.relays[obs.relayID]; hasOld {
+					nowCheck := time.Now()
+					for rid := range rr {
+						if _, hadBefore := prevRR[rid]; hadBefore {
+							continue
+						}
+						if newRC, hasNew := b.relays[rid]; hasNew && relayOutranks(newRC.info, oldRC.info) {
+							uOK, wOK, _, _ := newRC.healthState(nowCheck, b.opts.DisableUDP)
+							if uOK || wOK {
+								ps.rxRelay.Store(nil)
+								ps.upgradeTargetID = rid
+								ps.upgradeGraceUntil.Store(nowCheck.Add(5 * time.Second).UnixNano())
+								break
+							}
+						}
+					}
+				}
+			}
 		} else {
 			ps.reachableRelays = nil
 		}
@@ -477,17 +586,28 @@ func (b *Bind) ApplyConfig(peers []protocol.PeerInfo, relays []protocol.RelayInf
 				nextIPAddr[parsedIP.Unmap()] = ps
 			}
 		}
+		epSet := make(map[netip.AddrPort]struct{}, len(p.DirectEndpoints))
 		for _, ep := range p.DirectEndpoints {
 			if ap, err := netip.ParseAddrPort(ep); err == nil {
-				nextAddr[netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())] = ps
+				ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+				nextAddr[ap] = ps
+				epSet[ap] = struct{}{}
 			} else if addr, err := net.ResolveUDPAddr("udp4", ep); err == nil {
 				ap := addr.AddrPort()
-				nextAddr[netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())] = ps
+				ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+				nextAddr[ap] = ps
+				epSet[ap] = struct{}{}
 			}
 		}
+		// Prune stale directAddr that is no longer in the peer's reported DirectEndpoints.
 		if ps.directAddr.IsValid() {
-			nextAddr[ps.directAddr] = ps
+			if _, inNew := epSet[ps.directAddr]; inNew || ps.isDirectFresh(time.Now().UnixNano()) {
+				nextAddr[ps.directAddr] = ps
+			} else {
+				ps.directAddr = netip.AddrPort{}
+			}
 		}
+		ps.probeCandidates = nil
 	}
 	b.peers = nextPeers
 	b.ipToPub = nextIP
@@ -507,11 +627,12 @@ func (b *Bind) ApplyConfig(peers []protocol.PeerInfo, relays []protocol.RelayInf
 		wanted[r.ID] = r
 		order = append(order, r.ID)
 	}
+	b.relayInfos = wanted
 
 	var toStop []*relayClient
 	for id, rc := range b.relays {
 		want, keep := wanted[id]
-		if !keep || want.UDPAddr != rc.info.UDPAddr || want.WSSURL != rc.info.WSSURL || want.CertSHA256 != rc.info.CertSHA256 {
+		if !keep || want.UDPAddr != rc.info.UDPAddr || want.WSSURL != rc.info.WSSURL || want.CertSHA256 != rc.info.CertSHA256 || want.Region != rc.info.Region || want.Priority != rc.info.Priority {
 			toStop = append(toStop, rc)
 			delete(b.relays, id)
 		}
@@ -521,27 +642,26 @@ func (b *Bind) ApplyConfig(peers []protocol.PeerInfo, relays []protocol.RelayInf
 	for _, id := range order {
 		if _, exists := b.relays[id]; !exists {
 			rc := &relayClient{
-				info:     wanted[id],
-				bind:     b,
-				wakeCh:   make(chan struct{}, 1),
-				wsSendCh: make(chan []byte, 2048),
+				info:   wanted[id],
+				bind:   b,
+				wakeCh: make(chan struct{}, 1),
 			}
-			b.relays[id] = rc
-			if b.opened {
+			if b.opened && b.ctx != nil {
+				rc.ctx, rc.cancel = context.WithCancel(b.ctx)
 				toStart = append(toStart, rc)
 			}
+			b.relays[id] = rc
 		}
 	}
 	b.relayOrder = order
 	b.refreshPeerPathsLocked()
-	ctx := b.ctx
 	b.mu.Unlock()
 
 	for _, rc := range toStop {
 		rc.stop()
 	}
 	for _, rc := range toStart {
-		go rc.run(ctx)
+		go rc.run()
 	}
 	b.TriggerProbe()
 }
@@ -643,8 +763,8 @@ func (b *Bind) SnapshotRelayTelemetry() (map[string]string, map[string]float64) 
 	for _, rc := range relays {
 		rc.mu.RLock()
 		ver := rc.remoteVersion
-		udpOK := rc.udpAuthed && now.Sub(rc.udpSeen) < 45*time.Second
-		wsOK := rc.wsAuthed && now.Sub(rc.wsSeen) < 45*time.Second
+		udpOK := !b.opts.DisableUDP && rc.udpAuthed && rc.udpConn != nil && !rc.closed && now.Sub(rc.udpSeen) < 45*time.Second
+		wsOK := rc.wsAuthed && rc.wsSess != nil && !rc.wsSess.isStopped() && !rc.closed && now.Sub(rc.wsSeen) < 45*time.Second
 		rtt := 0.0
 		if udpOK && rc.udpRTTMs > 0 {
 			rtt = rc.udpRTTMs
@@ -652,12 +772,15 @@ func (b *Bind) SnapshotRelayTelemetry() (map[string]string, map[string]float64) 
 			rtt = rc.wsRTTMs
 		}
 		rc.mu.RUnlock()
+		if !udpOK && !wsOK {
+			continue
+		}
 		if ver != "" {
 			versions[rc.info.ID] = ver
 		}
 		if rtt > 0 {
 			rtts[rc.info.ID] = rtt
-		} else if udpOK || wsOK {
+		} else {
 			rtts[rc.info.ID] = 0.1
 		}
 	}
@@ -823,14 +946,19 @@ func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pa
 			return protocol.PathNone, netip.AddrPort{}, nil, false, "", 0
 
 		case protocol.RouteModeRelay:
-			if ps.routeRelayID != "" {
+			if ps.routeRelayID != "" && ps.peerReachesRelay(ps.routeRelayID, nowNano) {
 				if rc, ws, pt, desc, r := b.findHealthyRelayByIDLocked(ps.routeRelayID); rc != nil {
 					return pt, netip.AddrPort{}, rc, ws, desc, r
 				}
 			}
-			// Graceful fallback if pinned relay is temporarily unreachable: prefer common healthy relay first.
+			// Graceful fallback if pinned relay is unreachable by either side: prefer common/rx healthy relay first.
 			if rc, ws, pt, desc, r := b.pickBestRelayForPeerLocked(ps); rc != nil {
 				return pt, netip.AddrPort{}, rc, ws, desc, r
+			}
+			if ps.routeRelayID != "" {
+				if rc, ws, pt, desc, r := b.findHealthyRelayByIDLocked(ps.routeRelayID); rc != nil {
+					return pt, netip.AddrPort{}, rc, ws, desc, r
+				}
 			}
 			return protocol.PathNone, netip.AddrPort{}, nil, false, "", 0
 
@@ -838,13 +966,18 @@ func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pa
 			if !b.opts.DisableDirect && ps.isDirectFresh(nowNano) {
 				return protocol.PathDirect, ps.directAddr, nil, false, ps.directAddr.String(), ps.directRTTMs
 			}
-			if ps.routeRelayID != "" {
+			if ps.routeRelayID != "" && ps.peerReachesRelay(ps.routeRelayID, nowNano) {
 				if rc, ws, pt, desc, r := b.findHealthyRelayByIDLocked(ps.routeRelayID); rc != nil {
 					return pt, netip.AddrPort{}, rc, ws, desc, r
 				}
 			}
 			if rc, ws, pt, desc, r := b.pickBestRelayForPeerLocked(ps); rc != nil {
 				return pt, netip.AddrPort{}, rc, ws, desc, r
+			}
+			if ps.routeRelayID != "" {
+				if rc, ws, pt, desc, r := b.findHealthyRelayByIDLocked(ps.routeRelayID); rc != nil {
+					return pt, netip.AddrPort{}, rc, ws, desc, r
+				}
 			}
 			return protocol.PathNone, netip.AddrPort{}, nil, false, "", 0
 		}
@@ -869,7 +1002,10 @@ func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pa
 	}
 
 	if mode == protocol.ModeDirectOnly {
-		// In strict direct-only mode, allow LAN relay only (prefer common LAN relay), never public relays.
+		// In strict direct-only mode, allow LAN relay only (prefer rxRelay or common LAN relay), never public relays.
+		if rc, ws, pt, desc, r := b.freshRxRelayLocked(ps, "lan", nowNano); rc != nil {
+			return pt, netip.AddrPort{}, rc, ws, desc, r
+		}
 		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked("lan", ps, true); rc != nil {
 			return pt, netip.AddrPort{}, rc, ws, desc, r
 		}
@@ -879,23 +1015,46 @@ func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pa
 		return protocol.PathNone, netip.AddrPort{}, nil, false, "", 0
 	}
 
-	// Explicit relay pinning (supports any number of configured relays, including built-in control relay)
+	// Explicit relay pinning (supports any number of configured relays, including built-in control relay).
+	// Respect peerReachesRelay (which accounts for both ReachableRelays and fresh rxRelay): if the peer
+	// is proven to be arriving via a different relay or excludes preferredRelayID, prefer a common/rx relay
+	// first so pinning a LAN jump-relay on one host never blackholes WAN peers.
 	if mode == protocol.ModeRelay && b.preferredRelayID != "" {
-		if rc, ws, pt, desc, r := b.findHealthyRelayByIDLocked(b.preferredRelayID); rc != nil {
-			return pt, netip.AddrPort{}, rc, ws, desc, r
+		if ps == nil || ps.peerReachesRelay(b.preferredRelayID, nowNano) {
+			if rc, ws, pt, desc, r := b.findHealthyRelayByIDLocked(b.preferredRelayID); rc != nil {
+				return pt, netip.AddrPort{}, rc, ws, desc, r
+			}
+		} else {
+			if rc, ws, pt, desc, r := b.pickBestRelayForPeerLocked(ps); rc != nil {
+				return pt, netip.AddrPort{}, rc, ws, desc, r
+			}
+			if rc, ws, pt, desc, r := b.findHealthyRelayByIDLocked(b.preferredRelayID); rc != nil {
+				return pt, netip.AddrPort{}, rc, ws, desc, r
+			}
 		}
 	}
 
-	// Mode-specific relay pinning (prefer common relay in that tier first)
+	// Mode-specific relay pinning (prefer fresh rxRelay / common relay in that tier first, then common relay across tiers).
 	if mode == protocol.ModeRelay {
+		if rc, ws, pt, desc, r := b.freshRxRelayLocked(ps, "edge", nowNano); rc != nil {
+			return pt, netip.AddrPort{}, rc, ws, desc, r
+		}
 		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked("edge", ps, true); rc != nil {
 			return pt, netip.AddrPort{}, rc, ws, desc, r
+		}
+		if ps != nil && len(ps.reachableRelays) > 0 {
+			if rc, ws, pt, desc, r := b.pickBestRelayForPeerLocked(ps); rc != nil {
+				return pt, netip.AddrPort{}, rc, ws, desc, r
+			}
 		}
 		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked("edge", ps, false); rc != nil {
 			return pt, netip.AddrPort{}, rc, ws, desc, r
 		}
 	}
 	if mode == protocol.ModeFallback {
+		if rc, ws, pt, desc, r := b.freshRxRelayLocked(ps, "fallback", nowNano); rc != nil {
+			return pt, netip.AddrPort{}, rc, ws, desc, r
+		}
 		if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked("fallback", ps, true); rc != nil {
 			return pt, netip.AddrPort{}, rc, ws, desc, r
 		}
@@ -904,7 +1063,7 @@ func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pa
 		}
 	}
 
-	// Auto tier order: P1 lan -> P2/P3 edge -> P4 fallback -> any, strictly preferring
+	// Auto tier order: fresh rxRelay -> P1 lan -> P2/P3 edge -> P4 fallback -> any, strictly preferring
 	// relays where BOTH local node AND target peer are authenticated (prevents relay split-brain).
 	if rc, ws, pt, desc, r := b.pickBestRelayForPeerLocked(ps); rc != nil {
 		return pt, netip.AddrPort{}, rc, ws, desc, r
@@ -912,10 +1071,85 @@ func (b *Bind) pickTransportLocked(pub [32]byte, ps *peerState, mode string) (pa
 	return protocol.PathNone, netip.AddrPort{}, nil, false, "", 0
 }
 
+func (b *Bind) freshRxRelayLocked(ps *peerState, requiredRegion string, nowNano int64) (*relayClient, bool, string, string, float64) {
+	if ps == nil {
+		return nil, false, protocol.PathNone, "", 0
+	}
+	obs := ps.rxRelay.Load()
+	if obs == nil || obs.relayID == "" || nowNano-obs.seenNano >= int64(35*time.Second) {
+		return nil, false, protocol.PathNone, "", 0
+	}
+	rc, ok := b.relays[obs.relayID]
+	if !ok {
+		return nil, false, protocol.PathNone, "", 0
+	}
+	if requiredRegion != "" && protocol.NormalizeRegion(rc.info.Region) != requiredRegion {
+		return nil, false, protocol.PathNone, "", 0
+	}
+	return b.findHealthyRelayByIDLocked(obs.relayID)
+}
+
+func relayTierRank(region string) int {
+	switch protocol.NormalizeRegion(region) {
+	case "lan":
+		return 0
+	case "edge":
+		return 1
+	case "fallback":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func relayOutranks(cand, cur protocol.RelayInfo) bool {
+	ct, ot := relayTierRank(cand.Region), relayTierRank(cur.Region)
+	if ct != ot {
+		return ct < ot
+	}
+	return cand.Priority < cur.Priority
+}
+
+func (b *Bind) onRelayHealthyLocked(relayID string) {
+	rc, ok := b.relays[relayID]
+	if !ok {
+		return
+	}
+	// If a higher-tier/priority relay just became healthy and a peer is known to reach it,
+	// clear any lower-ranked rxRelay stickiness so the next packet upgrades seamlessly
+	// (e.g. returning from WAN relay-bj back to office LAN jump-relay).
+	for _, ps := range b.peers {
+		if ps == nil || len(ps.reachableRelays) == 0 {
+			continue
+		}
+		if _, peerHas := ps.reachableRelays[relayID]; !peerHas {
+			continue
+		}
+		obs := ps.rxRelay.Load()
+		if obs == nil || obs.relayID == "" || obs.relayID == relayID {
+			continue
+		}
+		if oldRC, exists := b.relays[obs.relayID]; exists && relayOutranks(rc.info, oldRC.info) {
+			ps.rxRelay.Store(nil)
+			ps.upgradeTargetID = relayID
+			ps.upgradeGraceUntil.Store(time.Now().Add(5 * time.Second).UnixNano())
+		}
+	}
+}
+
 func (b *Bind) pickBestRelayForPeerLocked(ps *peerState) (*relayClient, bool, string, string, float64) {
+	nowNano := time.Now().UnixNano()
 	tiers := []string{"lan", "edge", "fallback", ""}
+
+	// Pass 0: Reply symmetry — if we received real WireGuard packets from this peer over a
+	// still-healthy relay within the last 35s, reply via that exact relay immediately.
+	// This prevents asymmetric blackholes even when control-plane ReachableRelays is empty or stale.
+	if rc, ws, pt, desc, r := b.freshRxRelayLocked(ps, "", nowNano); rc != nil {
+		return rc, ws, pt, desc, r
+	}
+
 	// Pass 1: pick the highest-priority relay reachable by BOTH local node and target peer.
-	if ps != nil && (len(ps.reachableRelays) > 0 || (ps.rxRelayID != "" && time.Now().UnixNano()-ps.rxRelaySeenUnix.Load() < int64(35*time.Second))) {
+	if ps != nil && len(ps.reachableRelays) > 0 {
 		for _, tier := range tiers {
 			if rc, ws, pt, desc, r := b.findHealthyRelayForPeerLocked(tier, ps, true); rc != nil {
 				return rc, ws, pt, desc, r
@@ -931,17 +1165,24 @@ func (b *Bind) pickBestRelayForPeerLocked(ps *peerState) (*relayClient, bool, st
 	return nil, false, protocol.PathNone, "", 0
 }
 
+func (rc *relayClient) healthState(now time.Time, disableUDP bool) (udpOK bool, wsOK bool, uRTT float64, wRTT float64) {
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	if rc.closed {
+		return false, false, 0, 0
+	}
+	udpOK = !disableUDP && rc.udpAuthed && rc.udpConn != nil && now.Sub(rc.udpSeen) < 35*time.Second
+	wsOK = rc.wsAuthed && rc.wsSess != nil && !rc.wsSess.isStopped() && now.Sub(rc.wsSeen) < 45*time.Second
+	return udpOK, wsOK, rc.udpRTTMs, rc.wsRTTMs
+}
+
 func (b *Bind) findHealthyRelayByIDLocked(relayID string) (*relayClient, bool, string, string, float64) {
 	rc, ok := b.relays[relayID]
 	if !ok {
 		return nil, false, protocol.PathNone, "", 0
 	}
 	tier := protocol.NormalizeRegion(rc.info.Region)
-	rc.mu.RLock()
-	udpOK := !b.opts.DisableUDP && rc.udpAuthed && rc.udpConn != nil && time.Since(rc.udpSeen) < 35*time.Second
-	wsOK := rc.wsAuthed && rc.wsConn != nil && !rc.closed
-	uRTT, wRTT := rc.udpRTTMs, rc.wsRTTMs
-	rc.mu.RUnlock()
+	udpOK, wsOK, uRTT, wRTT := rc.healthState(time.Now(), b.opts.DisableUDP)
 
 	if udpOK {
 		pt := protocol.PathRelayUDP
@@ -964,15 +1205,33 @@ func (b *Bind) findHealthyRelayByIDLocked(relayID string) (*relayClient, bool, s
 	return nil, false, protocol.PathNone, "", 0
 }
 
+func (ps *peerState) peerReachesRelayStrict(relayID string, nowNano int64) bool {
+	if ps == nil {
+		return false
+	}
+	if obs := ps.rxRelay.Load(); obs != nil && obs.relayID == relayID && nowNano-obs.seenNano < int64(35*time.Second) {
+		return true
+	}
+	if len(ps.reachableRelays) == 0 {
+		return false
+	}
+	_, ok := ps.reachableRelays[relayID]
+	return ok
+}
+
 func (ps *peerState) peerReachesRelay(relayID string, nowNano int64) bool {
 	if ps == nil {
 		return true
 	}
-	if ps.rxRelayID == relayID && nowNano-ps.rxRelaySeenUnix.Load() < int64(35*time.Second) {
+	obs := ps.rxRelay.Load()
+	rxFresh := obs != nil && obs.relayID != "" && nowNano-obs.seenNano < int64(35*time.Second)
+	if rxFresh && obs.relayID == relayID {
 		return true
 	}
 	if len(ps.reachableRelays) == 0 {
-		return true
+		// If we recently observed packets arriving on a specific relay, do NOT treat unknown
+		// ReachableRelays as "all relays reachable" (prevents replying into unreachable LAN jumps).
+		return !rxFresh
 	}
 	_, ok := ps.reachableRelays[relayID]
 	return ok
@@ -983,7 +1242,8 @@ func (b *Bind) findHealthyRelayLocked(region string) (*relayClient, bool, string
 }
 
 func (b *Bind) findHealthyRelayForPeerLocked(region string, ps *peerState, requireCommon bool) (*relayClient, bool, string, string, float64) {
-	nowNano := time.Now().UnixNano()
+	now := time.Now()
+	nowNano := now.UnixNano()
 	for _, id := range b.relayOrder {
 		rc, ok := b.relays[id]
 		if !ok {
@@ -996,11 +1256,7 @@ func (b *Bind) findHealthyRelayForPeerLocked(region string, ps *peerState, requi
 		if region != "" && tier != region {
 			continue
 		}
-		rc.mu.RLock()
-		udpOK := !b.opts.DisableUDP && rc.udpAuthed && rc.udpConn != nil && time.Since(rc.udpSeen) < 35*time.Second
-		wsOK := rc.wsAuthed && rc.wsConn != nil && !rc.closed
-		uRTT, wRTT := rc.udpRTTMs, rc.wsRTTMs
-		rc.mu.RUnlock()
+		udpOK, wsOK, uRTT, wRTT := rc.healthState(now, b.opts.DisableUDP)
 
 		if udpOK {
 			pt := protocol.PathRelayUDP
@@ -1052,12 +1308,21 @@ func (b *Bind) receiveWithCtx(ctx context.Context, packets [][]byte, sizes []int
 	}
 }
 
-func (b *Bind) directReadLoop(udpConn *net.UDPConn) {
+func (b *Bind) directReadLoop(ctx context.Context, udpConn *net.UDPConn) {
 	buf := make([]byte, 65535)
 	for {
 		n, addrPort, err := udpConn.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			return
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// Transient UDP error (e.g. ICMP port unreachable on Windows/macOS) — back off briefly and keep reading.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			continue
 		}
 		if b.opts.DisableDirect {
 			continue
@@ -1081,18 +1346,22 @@ func (b *Bind) directReadLoop(udpConn *net.UDPConn) {
 		if ps != nil {
 			ep = ps.selfEndpoint
 			ps.rxBytes.Add(uint64(n))
-			ps.directSeenUnix.Store(nowNano)
 			ps.lastRxUnix.Store(nowNano)
-			if ps.directAddr != addrPort || ((mode == protocol.ModeAuto || mode == protocol.ModeDirectOnly) && ps.activePath != protocol.PathDirect) {
-				needUpdate = true
+			// Only refresh bidirectional directSeenUnix when addrPort has already been verified
+			// as bidirectional direct via TypeProbePong (prevents one-way UDP packets from
+			// promoting an asymmetric path to direct).
+			if ps.directAddr == addrPort {
+				ps.directSeenUnix.Store(nowNano)
+				if (mode == protocol.ModeAuto || mode == protocol.ModeDirectOnly) && ps.activePath != protocol.PathDirect {
+					needUpdate = true
+				}
 			}
 		}
 		b.mu.RUnlock()
 
 		if ps != nil && needUpdate {
 			b.mu.Lock()
-			if cur := b.addrToPeer[addrPort]; cur == ps {
-				ps.directAddr = addrPort
+			if cur := b.addrToPeer[addrPort]; cur == ps && ps.directAddr == addrPort {
 				if b.mode == protocol.ModeAuto || b.mode == protocol.ModeDirectOnly {
 					ps.setActivePathLocked(protocol.PathDirect)
 					ps.activeEP = addrPort.String()
@@ -1122,12 +1391,24 @@ func (b *Bind) handleProbePacket(udpConn *net.UDPConn, addrPort netip.AddrPort, 
 	switch pktType {
 	case protocol.TypeProbePing:
 		// Only reply to known allowed peers (defense-in-depth!).
+		// Receiving a Ping proves one-way peer->local reachability only; record addrPort as a
+		// probe candidate and reply with Pong, without marking bidirectional direct yet.
 		b.mu.Lock()
 		ps, known := b.peers[senderPub]
 		if known {
-			ps.directAddr = addrPort
-			ps.directSeenUnix.Store(nowNano)
-			b.addrToPeer[addrPort] = ps
+			exists := false
+			for _, c := range ps.probeCandidates {
+				if c == addrPort {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				if len(ps.probeCandidates) >= 4 {
+					ps.probeCandidates = ps.probeCandidates[1:]
+				}
+				ps.probeCandidates = append(ps.probeCandidates, addrPort)
+			}
 		}
 		b.mu.Unlock()
 		if known {
@@ -1135,16 +1416,18 @@ func (b *Bind) handleProbePacket(udpConn *net.UDPConn, addrPort netip.AddrPort, 
 			_, _ = udpConn.WriteToUDPAddrPort(pong, addrPort)
 		}
 	case protocol.TypeProbePong:
+		// Only confirm bidirectional direct reachability when Pong matches an outstanding Ping
+		// nonce sent to the same peer!
 		b.mu.Lock()
-		sentAt, ok := b.pendingPing[nonce]
-		delete(b.pendingPing, nonce)
-		if ps, known := b.peers[senderPub]; known {
-			ps.directAddr = addrPort
-			ps.directSeenUnix.Store(nowNano)
-			if ok {
-				ps.directRTTMs = float64(now.Sub(sentAt).Microseconds()) / 1000.0
+		pending, ok := b.pendingPing[nonce]
+		if ok && pending.pub == senderPub {
+			delete(b.pendingPing, nonce)
+			if ps, known := b.peers[senderPub]; known {
+				ps.directAddr = addrPort
+				ps.directSeenUnix.Store(nowNano)
+				ps.directRTTMs = float64(now.Sub(pending.sentAt).Microseconds()) / 1000.0
+				b.addrToPeer[addrPort] = ps
 			}
-			b.addrToPeer[addrPort] = ps
 		}
 		b.mu.Unlock()
 	}
@@ -1185,6 +1468,11 @@ func (b *Bind) TriggerProbe() {
 		if ps.directAddr.IsValid() {
 			eps = append(eps, ps.directAddr.String())
 		}
+		for _, cand := range ps.probeCandidates {
+			if cand.IsValid() {
+				eps = append(eps, cand.String())
+			}
+		}
 		if len(eps) > 0 {
 			targets = append(targets, target{pub: pub, eps: eps})
 		}
@@ -1192,7 +1480,7 @@ func (b *Bind) TriggerProbe() {
 	// Prune old pending pings.
 	cutoff := time.Now().Add(-10 * time.Second)
 	for k, v := range b.pendingPing {
-		if v.Before(cutoff) {
+		if v.sentAt.Before(cutoff) {
 			delete(b.pendingPing, k)
 		}
 	}
@@ -1217,7 +1505,7 @@ func (b *Bind) TriggerProbe() {
 			}
 			nonce := randUint64()
 			b.mu.Lock()
-			b.pendingPing[nonce] = now
+			b.pendingPing[nonce] = pendingProbe{pub: t.pub, sentAt: now}
 			if ps, ok := b.peers[t.pub]; ok {
 				b.addrToPeer[ap] = ps
 			}
@@ -1230,12 +1518,14 @@ func (b *Bind) TriggerProbe() {
 
 // Relay client lifecycle (UDP + WSS with cert pinning & automatic reconnect)
 
-func (rc *relayClient) run(parentCtx context.Context) {
-	ctx, cancel := context.WithCancel(parentCtx)
-	rc.mu.Lock()
-	rc.cancel = cancel
-	rc.mu.Unlock()
-
+func (rc *relayClient) run() {
+	rc.mu.RLock()
+	ctx := rc.ctx
+	closed := rc.closed
+	rc.mu.RUnlock()
+	if closed || ctx == nil || ctx.Err() != nil {
+		return
+	}
 	if rc.info.UDPAddr != "" && !rc.bind.opts.DisableUDP {
 		go rc.udpLoop(ctx)
 	}
@@ -1249,7 +1539,11 @@ func (rc *relayClient) stop() {
 	rc.closed = true
 	cancel := rc.cancel
 	uconn := rc.udpConn
-	wconn := rc.wsConn
+	wsSess := rc.wsSess
+	rc.udpConn = nil
+	rc.udpAuthed = false
+	rc.wsSess = nil
+	rc.wsAuthed = false
 	rc.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -1257,8 +1551,8 @@ func (rc *relayClient) stop() {
 	if uconn != nil {
 		_ = uconn.Close()
 	}
-	if wconn != nil {
-		_ = wconn.Close()
+	if wsSess != nil {
+		wsSess.stop()
 	}
 }
 
@@ -1300,24 +1594,45 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 	uconn := rawConn.(*net.UDPConn)
 	_ = uconn.SetReadBuffer(4 * 1024 * 1024)
 	_ = uconn.SetWriteBuffer(4 * 1024 * 1024)
-	defer uconn.Close()
+
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer func() {
+		sessCancel()
+		_ = uconn.Close()
+		rc.mu.Lock()
+		if rc.udpConn == uconn {
+			rc.udpConn = nil
+			rc.udpAuthed = false
+		}
+		rc.mu.Unlock()
+	}()
 
 	rc.mu.Lock()
+	if rc.closed {
+		rc.mu.Unlock()
+		return net.ErrClosed
+	}
 	rc.udpConn = uconn
 	rc.udpAuthed = false
 	rc.mu.Unlock()
 
-	sendAuth := func() {
+	sendAuth := func() error {
 		rc.bind.mu.RLock()
 		tk := rc.bind.ticketForRelayLocked(rc.info.ID)
 		rc.bind.mu.RUnlock()
+		if tk.ExpiresAt > 0 && time.Now().Unix() >= tk.ExpiresAt-60 && rc.bind.opts.OnTicketExpired != nil {
+			go rc.bind.opts.OnTicketExpired()
+		}
 		payload, _ := json.Marshal(tk)
 		frame := make([]byte, protocol.FrameHeaderSize+len(payload))
 		frame[0], frame[1], frame[2], frame[3] = protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayAuth, 0
 		copy(frame[4:], payload)
-		_, _ = uconn.Write(frame)
+		_, werr := uconn.Write(frame)
+		return werr
 	}
-	sendAuth()
+	if err := sendAuth(); err != nil {
+		return err
+	}
 
 	kaDone := make(chan struct{})
 	go func() {
@@ -1326,7 +1641,7 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-sessCtx.Done():
 				_ = uconn.Close()
 				return
 			case <-ticker.C:
@@ -1335,24 +1650,38 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 				stale := time.Since(rc.udpSeen) > 20*time.Second
 				rc.mu.RUnlock()
 				if !authed || stale {
-					sendAuth()
+					if err := sendAuth(); err != nil {
+						sessCancel()
+						_ = uconn.Close()
+						return
+					}
 				}
 				// Only send keepalives AFTER TypeRelayAuthOK proved bidirectional UDP.
 				// Sending keepalives on unauthenticated one-way UDP would fool the relay into
 				// thinking UDP is alive and blackholing return packets instead of using WSS.
 				if authed {
-					_, _ = uconn.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano()))
+					if _, err := uconn.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano())); err != nil {
+						sessCancel()
+						_ = uconn.Close()
+						return
+					}
 				}
 			}
 		}
 	}()
 
+	readTimeout := rc.bind.opts.UDPReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = 30 * time.Second
+	}
 	buf := make([]byte, 65535)
 	var lastReauth time.Time
 	for {
-		_ = uconn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		_ = uconn.SetReadDeadline(time.Now().Add(readTimeout))
 		n, err := uconn.Read(buf)
 		if err != nil {
+			sessCancel()
+			_ = uconn.Close()
 			<-kaDone
 			return err
 		}
@@ -1362,10 +1691,14 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 		switch buf[2] {
 		case protocol.TypeRelayAuthOK:
 			rc.mu.Lock()
+			wasAuthed := rc.udpAuthed
 			rc.udpAuthed = true
 			rc.udpSeen = time.Now()
 			rc.mu.Unlock()
 			rc.bind.mu.Lock()
+			if !wasAuthed {
+				rc.bind.onRelayHealthyLocked(rc.info.ID)
+			}
 			rc.bind.refreshPeerPathsLocked()
 			rc.bind.mu.Unlock()
 			_, _ = uconn.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano()))
@@ -1375,7 +1708,7 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 			rc.mu.Unlock()
 			if time.Since(lastReauth) >= time.Second {
 				lastReauth = time.Now()
-				sendAuth()
+				_ = sendAuth()
 			}
 		case protocol.TypeRelayKeepalive:
 			if n >= 12 {
@@ -1390,6 +1723,9 @@ func (rc *relayClient) runUDPSession(ctx context.Context) error {
 			}
 		case protocol.TypeRelayData:
 			if n > protocol.RelayDataHeader {
+				rc.mu.Lock()
+				rc.udpSeen = time.Now()
+				rc.mu.Unlock()
 				rc.deliverIncoming(buf[:n], false)
 			}
 		}
@@ -1415,10 +1751,10 @@ func (b *Bind) WakeRelays(forceReconnect bool) {
 		}
 		if forceReconnect {
 			rc.mu.RLock()
-			ws := rc.wsConn
+			sess := rc.wsSess
 			rc.mu.RUnlock()
-			if ws != nil {
-				_ = ws.Close()
+			if sess != nil {
+				sess.stop()
 			}
 		}
 	}
@@ -1430,10 +1766,6 @@ func (rc *relayClient) wssLoop(ctx context.Context) {
 			return
 		}
 		_ = rc.runWSSSession(ctx)
-		rc.mu.Lock()
-		rc.wsAuthed = false
-		rc.wsConn = nil
-		rc.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return
@@ -1478,24 +1810,41 @@ func (rc *relayClient) runWSSSession(ctx context.Context) error {
 			rc.mu.Unlock()
 		}
 	}
-	defer ws.Close()
 
-	// Send TypeRelayAuth frame immediately.
+	sess := newWSSession(ws)
+	clearSession := func() {
+		rc.mu.Lock()
+		if rc.wsSess == sess {
+			rc.wsSess = nil
+			rc.wsAuthed = false
+		}
+		rc.mu.Unlock()
+		sess.stop()
+	}
+	defer clearSession()
+
+	// Send TypeRelayAuth frame immediately with write deadline.
 	rc.bind.mu.RLock()
 	tk := rc.bind.ticketForRelayLocked(rc.info.ID)
 	rc.bind.mu.RUnlock()
+	if tk.ExpiresAt > 0 && time.Now().Unix() >= tk.ExpiresAt-60 && rc.bind.opts.OnTicketExpired != nil {
+		go rc.bind.opts.OnTicketExpired()
+	}
 	payload, _ := json.Marshal(tk)
 	authFrame := make([]byte, protocol.FrameHeaderSize+len(payload))
 	authFrame[0], authFrame[1], authFrame[2], authFrame[3] = protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayAuth, 0
 	copy(authFrame[4:], payload)
+	_ = ws.SetWriteDeadline(time.Now().Add(8 * time.Second))
 	if err := ws.WriteMessage(websocket.BinaryMessage, authFrame); err != nil {
 		return err
 	}
 
-	sendCh := make(chan []byte, 2048)
 	rc.mu.Lock()
-	rc.wsConn = ws
-	rc.wsSendCh = sendCh
+	if rc.closed {
+		rc.mu.Unlock()
+		return net.ErrClosed
+	}
+	rc.wsSess = sess
 	rc.wsAuthed = false
 	rc.mu.Unlock()
 
@@ -1507,19 +1856,20 @@ func (rc *relayClient) runWSSSession(ctx context.Context) error {
 		for {
 			select {
 			case <-ctx.Done():
-				_ = ws.Close()
+				clearSession()
 				return
-			case pkt, ok := <-sendCh:
-				if !ok {
-					return
-				}
+			case <-sess.stopCh:
+				return
+			case pkt := <-sess.sendCh:
 				_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				if err := ws.WriteMessage(websocket.BinaryMessage, pkt); err != nil {
+					clearSession()
 					return
 				}
 			case <-ticker.C:
 				_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				if err := ws.WriteMessage(websocket.BinaryMessage, protocol.BuildRelayKeepalive(time.Now().UnixNano())); err != nil {
+					clearSession()
 					return
 				}
 			}
@@ -1530,7 +1880,7 @@ func (rc *relayClient) runWSSSession(ctx context.Context) error {
 		_ = ws.SetReadDeadline(time.Now().Add(35 * time.Second))
 		mt, msg, err := ws.ReadMessage()
 		if err != nil {
-			close(sendCh)
+			clearSession()
 			<-writeDone
 			return err
 		}
@@ -1540,29 +1890,39 @@ func (rc *relayClient) runWSSSession(ctx context.Context) error {
 		switch msg[2] {
 		case protocol.TypeRelayAuthOK:
 			rc.mu.Lock()
-			rc.wsAuthed = true
-			rc.wsSeen = time.Now()
+			wasAuthed := rc.wsAuthed
+			if rc.wsSess == sess {
+				rc.wsAuthed = true
+				rc.wsSeen = time.Now()
+			}
 			rc.mu.Unlock()
 			rc.bind.mu.Lock()
+			if !wasAuthed {
+				rc.bind.onRelayHealthyLocked(rc.info.ID)
+			}
 			rc.bind.refreshPeerPathsLocked()
 			rc.bind.mu.Unlock()
-			select {
-			case sendCh <- protocol.BuildRelayKeepalive(time.Now().UnixNano()):
-			default:
-			}
+			_ = sess.trySend(protocol.BuildRelayKeepalive(time.Now().UnixNano()))
 		case protocol.TypeRelayKeepalive:
 			if len(msg) >= 12 {
 				sentNs := int64(binary.BigEndian.Uint64(msg[4:12]))
 				rtt := float64(time.Since(time.Unix(0, sentNs)).Microseconds()) / 1000.0
 				rc.mu.Lock()
-				rc.wsSeen = time.Now()
-				if rtt > 0 && rtt < 10000 {
-					rc.wsRTTMs = rtt
+				if rc.wsSess == sess {
+					rc.wsSeen = time.Now()
+					if rtt > 0 && rtt < 10000 {
+						rc.wsRTTMs = rtt
+					}
 				}
 				rc.mu.Unlock()
 			}
 		case protocol.TypeRelayData:
 			if len(msg) > protocol.RelayDataHeader {
+				rc.mu.Lock()
+				if rc.wsSess == sess {
+					rc.wsSeen = time.Now()
+				}
+				rc.mu.Unlock()
 				rc.deliverIncoming(msg, true)
 			}
 		}
@@ -1572,7 +1932,7 @@ func (rc *relayClient) runWSSSession(ctx context.Context) error {
 func (rc *relayClient) sendUDP(frame []byte) error {
 	rc.mu.RLock()
 	uconn := rc.udpConn
-	authed := rc.udpAuthed
+	authed := rc.udpAuthed && !rc.closed
 	rc.mu.RUnlock()
 	if uconn == nil || !authed {
 		return errors.New("relay UDP not ready")
@@ -1583,19 +1943,13 @@ func (rc *relayClient) sendUDP(frame []byte) error {
 
 func (rc *relayClient) sendWS(frame []byte) error {
 	rc.mu.RLock()
-	ch := rc.wsSendCh
-	authed := rc.wsAuthed
-	closed := rc.closed
+	sess := rc.wsSess
+	authed := rc.wsAuthed && !rc.closed
 	rc.mu.RUnlock()
-	if !authed || closed || ch == nil {
+	if !authed || sess == nil {
 		return errors.New("relay WSS not ready")
 	}
-	select {
-	case ch <- frame:
-		return nil
-	default:
-		return errors.New("relay WSS send buffer full")
-	}
+	return sess.trySend(frame)
 }
 
 func (rc *relayClient) deliverIncoming(frame []byte, viaWS bool) {
@@ -1615,9 +1969,21 @@ func (rc *relayClient) deliverIncoming(frame []byte, viaWS bool) {
 	if ps != nil {
 		ep = ps.selfEndpoint
 		ps.rxBytes.Add(uint64(payloadLen))
-		ps.rxRelaySeenUnix.Store(nowNano)
+		// During an active WAN->LAN upgrade grace window, deliver in-flight lower-ranked WAN
+		// packets without letting them re-pin rxRelay back to the lower-ranked relay.
+		suppressRxPin := false
+		if grace := ps.upgradeGraceUntil.Load(); grace > nowNano {
+			if targetID := ps.upgradeTargetID; targetID != "" && targetID != rc.info.ID {
+				if targetRC, ok := rc.bind.relays[targetID]; ok && relayOutranks(targetRC.info, rc.info) {
+					suppressRxPin = true
+				}
+			}
+		}
+		if !suppressRxPin {
+			ps.rxRelay.Store(&rxRelayObs{relayID: rc.info.ID, seenNano: nowNano})
+		}
 		ps.lastRxUnix.Store(nowNano)
-		if ps.rxRelayID != rc.info.ID || ps.activePath == "" || ps.activePath == protocol.PathNone {
+		if ps.activePath == "" || ps.activePath == protocol.PathNone {
 			needUpdate = true
 		}
 	}
@@ -1635,7 +2001,6 @@ func (rc *relayClient) deliverIncoming(frame []byte, viaWS bool) {
 		}
 		rc.bind.mu.Lock()
 		if cur := rc.bind.peers[srcPub]; cur == ps {
-			ps.rxRelayID = rc.info.ID
 			if ps.activePath == "" || ps.activePath == protocol.PathNone {
 				ps.setActivePathLocked(pt)
 				ps.activeRelayID = rc.info.ID

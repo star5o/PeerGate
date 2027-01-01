@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,7 @@ type nodeConn struct {
 	networkID string
 	conn      *websocket.Conn
 	sendCh    chan []byte
+	pushMu    sync.Mutex // serializes compileNodeBundle + config_push enqueue per node
 	mu        sync.Mutex
 	closed    bool
 }
@@ -81,6 +83,8 @@ type Server struct {
 	nodeTopoObs        map[string]nodeTopoObs  // nodeID -> live relay RTTs & jump-relay stats
 	peerDataPlaneObs   map[string]time.Time    // nodeID -> last time any online peer saw it alive on data plane
 	broadcastTimers    map[string]*time.Timer  // networkID -> coalesced BroadcastNetwork timer
+	broadcastRunning   map[string]bool         // networkID -> serialized BroadcastNetwork in flight
+	broadcastDirty     map[string]bool         // networkID -> follow-up BroadcastNetwork needed
 	upgrader           websocket.Upgrader
 }
 
@@ -128,8 +132,10 @@ func (s *Server) StartBackground(ctx context.Context) {
 	}()
 
 	ticker := time.NewTicker(1 * time.Minute)
+	ticketTicker := time.NewTicker(6 * time.Hour)
 	go func() {
 		defer ticker.Stop()
+		defer ticketTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
@@ -143,6 +149,11 @@ func (s *Server) StartBackground(ctx context.Context) {
 				}
 				s.store.PruneOldFlows(days)
 				s.enforceExpirations()
+				s.pruneStaleObservations()
+				s.relayHub.PruneStalePeers(5 * time.Minute)
+			case <-ticketTicker.C:
+				// Proactively rotate 24h relay tickets for all online nodes before expiry.
+				s.BroadcastNetwork("")
 			}
 		}
 	}()
@@ -373,23 +384,101 @@ func (s *Server) compileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, e
 	return bundle, nil
 }
 
-func (s *Server) BroadcastNetwork(networkID string) {
-	s.mu.RLock()
-	targets := make([]*nodeConn, 0, len(s.conns))
-	for _, nc := range s.conns {
-		if networkID == "" || nc.networkID == networkID {
-			targets = append(targets, nc)
-		}
-	}
-	s.mu.RUnlock()
+func (s *Server) pushBundleToNode(nc *nodeConn) {
+	nc.pushMu.Lock()
+	defer nc.pushMu.Unlock()
 
-	for _, nc := range targets {
-		bundle, err := s.compileNodeBundle(nc.nodeID)
-		if err != nil {
+	nc.mu.Lock()
+	closed := nc.closed
+	nc.mu.Unlock()
+	if closed {
+		return
+	}
+
+	bundle, err := s.compileNodeBundle(nc.nodeID)
+	if err != nil {
+		// Only kick on permanent rejection (deleted/disabled/expired), never on transient DB errors.
+		if errors.Is(err, store.ErrNodeRejected) || errors.Is(err, sql.ErrNoRows) {
 			s.KickNode(nc.nodeID, err.Error())
-			continue
+		} else {
+			log.Printf("compileNodeBundle transient error for %s: %v", nc.nodeID, err)
 		}
-		nc.sendJSON(protocol.WSMessage{Type: "config_push", Payload: bundle})
+		return
+	}
+	if !nc.sendJSON(protocol.WSMessage{Type: "config_push", Payload: bundle}) {
+		// Queue is wedged/full: close connection so the node reconnects and fetches a fresh bundle.
+		nc.close()
+	}
+}
+
+func (s *Server) BroadcastNetwork(networkID string) {
+	// Fan out global broadcast ("") to each distinct active network so global and single-network
+	// broadcasts share the exact same per-network serialization lock.
+	if networkID == "" {
+		s.mu.RLock()
+		netSet := make(map[string]struct{})
+		for _, nc := range s.conns {
+			if nc.networkID != "" {
+				netSet[nc.networkID] = struct{}{}
+			}
+		}
+		s.mu.RUnlock()
+		for nid := range netSet {
+			s.BroadcastNetwork(nid)
+		}
+		return
+	}
+
+	// Serialize broadcasts per network so concurrent mutations/heartbeats can never deliver
+	// an older compiled bundle after a newer one.
+	s.mu.Lock()
+	if s.broadcastRunning == nil {
+		s.broadcastRunning = make(map[string]bool)
+		s.broadcastDirty = make(map[string]bool)
+	}
+	if s.broadcastRunning[networkID] {
+		s.broadcastDirty[networkID] = true
+		s.mu.Unlock()
+		return
+	}
+	s.broadcastRunning[networkID] = true
+	s.mu.Unlock()
+
+	finished := false
+	defer func() {
+		if !finished {
+			s.mu.Lock()
+			delete(s.broadcastRunning, networkID)
+			s.mu.Unlock()
+		}
+	}()
+
+	for {
+		s.mu.RLock()
+		targets := make([]*nodeConn, 0, len(s.conns))
+		for _, nc := range s.conns {
+			if nc.networkID == networkID {
+				targets = append(targets, nc)
+			}
+		}
+		s.mu.RUnlock()
+
+		for _, nc := range targets {
+			s.pushBundleToNode(nc)
+		}
+
+		// Atomically inspect dirty and clear broadcastRunning under the same lock so no
+		// concurrent caller can set dirty=true without an active runner to drain it.
+		s.mu.Lock()
+		dirty := s.broadcastDirty[networkID]
+		delete(s.broadcastDirty, networkID)
+		if !dirty {
+			delete(s.broadcastRunning, networkID)
+			finished = true
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -442,6 +531,9 @@ func (s *Server) CloseAll() {
 	s.mu.Unlock()
 	for _, nc := range conns {
 		nc.close()
+	}
+	if s.relayHub != nil {
+		s.relayHub.Close()
 	}
 }
 
@@ -600,8 +692,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid node token")
 		return
 	}
-	bundle, err := s.compileNodeBundle(node.ID)
-	if err != nil {
+	if _, err := s.compileNodeBundle(node.ID); err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
@@ -626,13 +717,14 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.store.SetNodeOnline(node.ID, true)
-	nc.sendJSON(protocol.WSMessage{Type: "config_push", Payload: bundle})
+	s.pushBundleToNode(nc)
 	s.scheduleBroadcastNetwork(node.NetworkID)
 
-	// Writer goroutine.
+	// Writer goroutine. Closing nc on any write error unblocks the reader loop promptly.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer nc.close()
 		pingTicker := time.NewTicker(25 * time.Second)
 		defer pingTicker.Stop()
 		for {
@@ -693,6 +785,8 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 			}
 		case "ping":
 			nc.sendJSON(protocol.WSMessage{Type: "pong", Payload: time.Now().Unix()})
+		case "refresh_config":
+			s.pushBundleToNode(nc)
 		}
 	}
 
@@ -702,6 +796,7 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if cur := s.conns[node.ID]; cur == nc {
 		delete(s.conns, node.ID)
+		delete(s.nodeTopoObs, node.ID)
 		_ = s.store.SetNodeOnline(node.ID, false)
 	}
 	s.mu.Unlock()

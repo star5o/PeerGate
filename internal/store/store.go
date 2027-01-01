@@ -20,6 +20,9 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// ErrNodeRejected indicates a node is permanently rejected (disabled or expired) and should be kicked.
+var ErrNodeRejected = errors.New("node is disabled or expired")
+
 // Domain models stored in SQLite and returned by Control Plane REST APIs.
 
 type Network struct {
@@ -508,6 +511,21 @@ func (s *Store) SetSetting(key, value string) error {
 }
 
 func (s *Store) BumpConfigVersion() int64 {
+	tx, err := s.db.Begin()
+	if err == nil {
+		var cur int64 = 1
+		var v string
+		if tx.QueryRow(`SELECT value FROM settings WHERE key='config_version'`).Scan(&v) == nil {
+			fmt.Sscanf(v, "%d", &cur)
+		}
+		next := cur + 1
+		if _, werr := tx.Exec(`INSERT INTO settings(key, value) VALUES('config_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, fmt.Sprintf("%d", next)); werr == nil {
+			if cerr := tx.Commit(); cerr == nil {
+				return next
+			}
+		}
+		_ = tx.Rollback()
+	}
 	var cur int64 = 1
 	if v, err := s.GetSetting("config_version"); err == nil {
 		fmt.Sscanf(v, "%d", &cur)
@@ -1290,16 +1308,37 @@ func (s *Store) ListNodes(networkID string) ([]Node, error) {
 }
 
 func (s *Store) GetNode(id string) (*Node, error) {
-	nodes, err := s.ListNodes("")
+	q := `SELECT n.id, n.network_id, n.user_id, COALESCE(u.username,''), COALESCE(u.display_name,''),
+	             n.name, n.role, n.overlay_ip, n.pub_key, n.node_token, n.direct_endpoints_json,
+	             n.advertised_routes_json, n.approved_routes_json,
+	             n.os, n.arch, n.version, n.mode, n.online, n.approved, n.primary_path, n.avg_rtt_ms,
+	             n.tx_bytes, n.rx_bytes, n.peer_states_json,
+	             n.relay_enabled, n.relay_secret, n.relay_udp_port, n.relay_wss_port, n.relay_priority, n.relay_cert_sha256, n.relay_active,
+	             n.last_seen, n.expires_at, n.disabled, n.created_at
+	      FROM nodes n
+	      LEFT JOIN users u ON u.id = n.user_id
+	      WHERE n.id=?`
+	userGroups := s.loadUserGroupNames()
+	dom := s.HostDomain()
+	rows, err := s.db.Query(q, id)
 	if err != nil {
 		return nil, err
 	}
-	for i := range nodes {
-		if nodes[i].ID == id {
-			return &nodes[i], nil
+	defer rows.Close()
+	if !rows.Next() {
+		if rerr := rows.Err(); rerr != nil {
+			return nil, rerr
 		}
+		return nil, sql.ErrNoRows
 	}
-	return nil, sql.ErrNoRows
+	n, err := scanNode(rows, userGroups, dom)
+	if err != nil {
+		return nil, err
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, rerr
+	}
+	return &n, nil
 }
 
 func (s *Store) GetNodeByToken(token string) (*Node, error) {
@@ -1789,7 +1828,7 @@ func (s *Store) CompileNodeBundle(nodeID string) (*protocol.NodeConfigBundle, er
 	}
 	now := time.Now()
 	if target.Disabled || (target.ExpiresAt > 0 && now.Unix() > target.ExpiresAt) {
-		return nil, errors.New("node is disabled or expired")
+		return nil, ErrNodeRejected
 	}
 
 	netObj, err := s.GetNetwork(target.NetworkID)

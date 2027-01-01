@@ -38,7 +38,7 @@ type RelayView struct {
 }
 
 func (s *Server) recordClientRelayTelemetry(hb protocol.NodeHeartbeat) {
-	if len(hb.RelayVersions) == 0 && len(hb.RelayRTTMs) == 0 {
+	if len(hb.RelayRTTMs) == 0 {
 		return
 	}
 	now := time.Now()
@@ -47,21 +47,17 @@ func (s *Server) recordClientRelayTelemetry(hb protocol.NodeHeartbeat) {
 	if s.relayClientObs == nil {
 		s.relayClientObs = make(map[string]relayRuntime)
 	}
-	for id, ver := range hb.RelayVersions {
-		cur := s.relayClientObs[id]
-		if strings.TrimSpace(ver) != "" {
-			cur.Version = strings.TrimSpace(ver)
-		}
-		cur.Online = true
-		cur.Source = "client"
-		cur.LastSeen = now
-		s.relayClientObs[id] = cur
-	}
+	// Only treat a relay as online when the client reports a live positive RTT for it.
+	// Version strings are attached only for relays proven live in RelayRTTMs.
 	for id, rtt := range hb.RelayRTTMs {
+		if rtt <= 0 {
+			continue
+		}
 		cur := s.relayClientObs[id]
 		cur.Online = true
-		if rtt > 0 {
-			cur.AvgRTTMs = rtt
+		cur.AvgRTTMs = rtt
+		if ver := strings.TrimSpace(hb.RelayVersions[id]); ver != "" {
+			cur.Version = ver
 		}
 		cur.Source = "client"
 		cur.LastSeen = now
@@ -174,7 +170,10 @@ func probeRelayHealth(parentCtx context.Context, r protocol.RelayInfo) relayRunt
 	ctx, cancel := context.WithTimeout(parentCtx, 1500*time.Millisecond)
 	defer cancel()
 
-	tr := &http.Transport{}
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
 	if r.CertSHA256 != "" {
 		tr.TLSClientConfig = &tls.Config{
 			InsecureSkipVerify:    true,

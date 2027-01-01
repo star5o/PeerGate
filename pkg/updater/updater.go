@@ -518,7 +518,7 @@ func DownloadVerified(ctx context.Context, info *UpdateInfo, destPath string) er
 	}
 
 	hasher := sha256.New()
-	_, copyErr := io.Copy(io.MultiWriter(f, hasher), io.LimitReader(resp.Body, maxDownloadLen))
+	written, copyErr := io.Copy(io.MultiWriter(f, hasher), io.LimitReader(resp.Body, maxDownloadLen+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmpPath)
@@ -527,6 +527,18 @@ func DownloadVerified(ctx context.Context, info *UpdateInfo, destPath string) er
 	if closeErr != nil {
 		_ = os.Remove(tmpPath)
 		return closeErr
+	}
+	if written > maxDownloadLen {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("download %s exceeded max allowed size (%d bytes)", info.AssetName, maxDownloadLen)
+	}
+	if resp.ContentLength > 0 && written != resp.ContentLength {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("download %s truncated (got %d of %d bytes)", info.AssetName, written, resp.ContentLength)
+	}
+	if resp.ContentLength <= 0 && info.AssetSize > 0 && written != info.AssetSize {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("download %s size mismatch (got %d of expected %d bytes)", info.AssetName, written, info.AssetSize)
 	}
 
 	gotHash := strings.ToLower(hex.EncodeToString(hasher.Sum(nil)))

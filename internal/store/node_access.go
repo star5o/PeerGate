@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/star5o/peergate/pkg/protocol"
 )
 
 // NodeAccessUpdateResult summarizes the node-level ACL diff applied by SetNodeAccess.
@@ -48,6 +50,9 @@ func (s *Store) SetNodeAccess(nodeID string, outboundTargetIDs *[]string, inboun
 	ports = strings.TrimSpace(ports)
 	if ports == "" {
 		ports = "*"
+	}
+	if _, err := protocol.ParsePortRanges(ports); err != nil {
+		return nil, fmt.Errorf("invalid ports %q: %w", ports, err)
 	}
 
 	now := time.Now().Unix()

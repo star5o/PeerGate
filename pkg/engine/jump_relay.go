@@ -153,6 +153,7 @@ func (j *jumpRelayRunner) reconcile(cfg *protocol.JumpRelayConfig, statePath, ov
 	httpSrv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	go func() {
 		_ = httpSrv.Serve(tlsLn)
@@ -181,13 +182,18 @@ func (j *jumpRelayRunner) stopLocked() {
 		j.cancel()
 		j.cancel = nil
 	}
+	// Explicitly close the relay hub to terminate all hijacked WSS client connections
+	// (http.Server.Shutdown does not close upgraded WebSocket connections).
+	if j.hub != nil {
+		j.hub.Close()
+		j.hub = nil
+	}
 	if j.httpSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = j.httpSrv.Shutdown(ctx)
 		cancel()
 		j.httpSrv = nil
 	}
-	j.hub = nil
 	j.active = false
 	j.udpPort = 0
 	j.wssPort = 0

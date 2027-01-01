@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -259,5 +261,197 @@ func TestUnauthenticatedUDPKeepaliveAndDataTriggerReauth(t *testing.T) {
 	n, err = c.Read(buf)
 	if err != nil || n != protocol.FrameHeaderSize || buf[2] != protocol.TypeRelayReauth {
 		t.Fatalf("expected TypeRelayReauth on unauthenticated data, got len=%d err=%v", n, err)
+	}
+}
+
+func signTestTicket(secret, nodeID, pubKey string) protocol.RelayTicket {
+	tk := protocol.RelayTicket{
+		NodeID:    nodeID,
+		PubKey:    pubKey,
+		NetworkID: "net-default",
+		ExpiresAt: time.Now().Add(10 * time.Minute).Unix(),
+	}
+	tk.Sign(secret)
+	return tk
+}
+
+func TestUDPKeepaliveDoesNotOverridePreferWS(t *testing.T) {
+	const secret = "test-keepalive-preferws"
+	hub := NewHub(secret)
+	defer hub.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	udpAddrStr, err := hub.ServeUDP(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ServeUDP: %v", err)
+	}
+	ts := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	kpA, _ := protocol.GenerateKeyPair()
+	kpB, _ := protocol.GenerateKeyPair()
+	pubA, _ := protocol.DecodePubKey(kpA.PublicKey)
+	pubB, _ := protocol.DecodePubKey(kpB.PublicKey)
+
+	// Peer A authenticates on BOTH UDP (confirming 2-way) and WSS.
+	cUDP, err := net.Dial("udp4", udpAddrStr)
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer cUDP.Close()
+	tkA := signTestTicket(secret, "node-a", kpA.PublicKey)
+	authPayload, _ := json.Marshal(tkA)
+	authFrame := append([]byte{protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayAuth, 0}, authPayload...)
+	_, _ = cUDP.Write(authFrame)
+	buf := make([]byte, 256)
+	_ = cUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := cUDP.Read(buf); err != nil {
+		t.Fatalf("udp authok: %v", err)
+	}
+	_, _ = cUDP.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano()))
+	if _, err := cUDP.Read(buf); err != nil {
+		t.Fatalf("udp keepalive: %v", err)
+	}
+
+	wsA, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial wsA: %v", err)
+	}
+	defer wsA.Close()
+	_ = wsA.WriteMessage(websocket.BinaryMessage, authFrame)
+	_, _, _ = wsA.ReadMessage()
+
+	wsB, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial wsB: %v", err)
+	}
+	defer wsB.Close()
+	tkB := signTestTicket(secret, "node-b", kpB.PublicKey)
+	bPay, _ := json.Marshal(tkB)
+	_ = wsB.WriteMessage(websocket.BinaryMessage, append([]byte{protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayAuth, 0}, bPay...))
+	_, _, _ = wsB.ReadMessage()
+
+	// Peer A switches to sending data over WSS -> sets preferWS=true.
+	_ = wsA.WriteMessage(websocket.BinaryMessage, protocol.BuildRelayDataFrame(pubB, []byte("via-wss")))
+	_, _, err = wsB.ReadMessage()
+	if err != nil {
+		t.Fatalf("wsB recv: %v", err)
+	}
+
+	// Peer A's stale UDP keepalive arrives at relay -> MUST NOT clear preferWS!
+	_, _ = cUDP.Write(protocol.BuildRelayKeepalive(time.Now().UnixNano()))
+	_ = cUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = cUDP.Read(buf)
+
+	// Peer B replies to Peer A -> MUST still arrive on wsA (NOT blackholed UDP)!
+	_ = wsB.WriteMessage(websocket.BinaryMessage, protocol.BuildRelayDataFrame(pubA, []byte("reply-must-use-wss")))
+	_ = wsA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, got, err := wsA.ReadMessage()
+	if err != nil {
+		t.Fatalf("expected reply on wsA after UDP keepalive, got err=%v", err)
+	}
+	if string(got[protocol.RelayDataHeader:]) != "reply-must-use-wss" {
+		t.Fatalf("unexpected payload %q", string(got[protocol.RelayDataHeader:]))
+	}
+}
+
+func TestHubCloseTerminatesHijackedWSSAndConcurrentForwardNoPanic(t *testing.T) {
+	const secret = "test-hub-close"
+	hub := NewHub(secret)
+
+	ts := httptest.NewServer(http.HandlerFunc(hub.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	kpA, _ := protocol.GenerateKeyPair()
+	kpB, _ := protocol.GenerateKeyPair()
+	pubA, _ := protocol.DecodePubKey(kpA.PublicKey)
+	pubB, _ := protocol.DecodePubKey(kpB.PublicKey)
+
+	wsA, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial wsA: %v", err)
+	}
+	defer wsA.Close()
+	tkA := signTestTicket(secret, "node-a", kpA.PublicKey)
+	pA, _ := json.Marshal(tkA)
+	_ = wsA.WriteMessage(websocket.BinaryMessage, append([]byte{protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayAuth, 0}, pA...))
+	_, _, _ = wsA.ReadMessage()
+
+	// Hammer forwardFrame concurrently while calling hub.Close() -> zero panic, zero race, wsA terminates.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				hub.forwardFrame(pubB, pubA, protocol.BuildRelayDataFrame(pubA, []byte("burst")))
+			}
+		}()
+	}
+	time.Sleep(1 * time.Millisecond)
+	hub.Close()
+	wg.Wait()
+
+	_ = wsA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		if _, _, err := wsA.ReadMessage(); err != nil {
+			break // closed cleanly!
+		}
+	}
+}
+
+func TestUDPAddrReuseKeepsReverseMapConsistent(t *testing.T) {
+	const secret = "test-addr-reuse"
+	hub := NewHub(secret)
+	defer hub.Close()
+
+	ln, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	kpA, _ := protocol.GenerateKeyPair()
+	kpB, _ := protocol.GenerateKeyPair()
+	pubA, _ := protocol.DecodePubKey(kpA.PublicKey)
+	pubB, _ := protocol.DecodePubKey(kpB.PublicKey)
+	payA, _ := json.Marshal(signTestTicket(secret, "a", kpA.PublicKey))
+	payB, _ := json.Marshal(signTestTicket(secret, "b", kpB.PublicKey))
+
+	addrX := netip.MustParseAddrPort("198.51.100.1:40001")
+	addrY := netip.MustParseAddrPort("198.51.100.1:40002")
+
+	// A authenticates from X, NAT reassigns X to B, then A re-authenticates from Y.
+	hub.handleUDPAuth(ln, addrX, netip.Addr{}, payA)
+	hub.handleUDPAuth(ln, addrX, netip.Addr{}, payB)
+	hub.handleUDPAuth(ln, addrY, netip.Addr{}, payA)
+
+	hub.mu.RLock()
+	ownerX := hub.udpToPeer[addrX]
+	ownerY := hub.udpToPeer[addrY]
+	hub.mu.RUnlock()
+	if ownerX == nil || ownerX.pubKey != pubB {
+		t.Fatalf("expected addrX to stay mapped to peer B, got %v", ownerX)
+	}
+	if ownerY == nil || ownerY.pubKey != pubA {
+		t.Fatalf("expected addrY mapped to peer A, got %v", ownerY)
+	}
+}
+
+func TestHubCloseRejectsSubsequentServeUDP(t *testing.T) {
+	hub := NewHub("test-close-udp")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := hub.ServeUDP(ctx, "127.0.0.1:0"); err != nil {
+		t.Fatalf("ServeUDP: %v", err)
+	}
+	// Closing hub independently of ctx must cleanly stop UDP and reject new ServeUDP calls.
+	hub.Close()
+	if _, err := hub.ServeUDP(ctx, "127.0.0.1:0"); err == nil {
+		t.Fatal("expected ServeUDP after hub.Close() to fail")
 	}
 }

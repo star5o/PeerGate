@@ -86,6 +86,7 @@ func main() {
 			Addr:              *wssListen,
 			Handler:           mux,
 			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
 			TLSConfig: &tls.Config{
 				MinVersion:   tls.VersionTLS13,
 				Certificates: []tls.Certificate{tlsCert},
@@ -101,6 +102,7 @@ func main() {
 
 	<-ctx.Done()
 	log.Printf("shutting down peergate-relay...")
+	hub.Close()
 	if wssSrv != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutCancel()

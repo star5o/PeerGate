@@ -56,9 +56,12 @@ type TopologyRecommendation struct {
 	EstRTTMs  float64 `json:"est_rtt_ms"`
 }
 
+const topoObsTTL = 90 * time.Second
+
 // recordNodeTopology stores live per-node relay RTTs and jump-relay telemetry.
 // Returns true ONLY when the peer's set of reachable relay IDs changed (never on RTT jitter),
-// so the control plane can immediately push updated ReachableRelays to peers for common-relay routing.
+// OR when recovering from an expired/stale observation (>90s) so control plane immediately
+// re-pushes ReachableRelays after laptop sleep/wake or transient disconnect.
 func (s *Server) recordNodeTopology(nodeID string, hb protocol.NodeHeartbeat) bool {
 	now := time.Now()
 	s.mu.Lock()
@@ -67,6 +70,12 @@ func (s *Server) recordNodeTopology(nodeID string, hb protocol.NodeHeartbeat) bo
 		s.nodeTopoObs = make(map[string]nodeTopoObs)
 	}
 	prev := s.nodeTopoObs[nodeID]
+	prevFresh := !prev.UpdatedAt.IsZero() && now.Sub(prev.UpdatedAt) < topoObsTTL
+	var prevRelays []string
+	if prevFresh {
+		prevRelays = prev.ReachableRelays
+	}
+
 	obs := nodeTopoObs{UpdatedAt: now}
 	if len(hb.RelayRTTMs) > 0 {
 		cp := make(map[string]float64, len(hb.RelayRTTMs))
@@ -99,7 +108,42 @@ func (s *Server) recordNodeTopology(nodeID string, hb protocol.NodeHeartbeat) bo
 			}
 		}
 	}
-	return !equalStringSlices(prev.ReachableRelays, obs.ReachableRelays)
+	return !equalStringSlices(prevRelays, obs.ReachableRelays)
+}
+
+// clearNodeTopology clears cached reachable-relay telemetry when a node's control WS disconnects
+// so peers do not retain stale relay lists and reconnecting always triggers a fresh broadcast.
+func (s *Server) clearNodeTopology(nodeID string) {
+	s.mu.Lock()
+	delete(s.nodeTopoObs, nodeID)
+	s.mu.Unlock()
+}
+
+// pruneStaleObservations periodically reaps expired in-memory telemetry maps to prevent unbounded growth.
+func (s *Server) pruneStaleObservations() {
+	now := time.Now()
+	s.mu.Lock()
+	for id, obs := range s.nodeTopoObs {
+		if now.Sub(obs.UpdatedAt) > 10*time.Minute {
+			delete(s.nodeTopoObs, id)
+		}
+	}
+	for id, ts := range s.peerDataPlaneObs {
+		if now.Sub(ts) > 10*time.Minute {
+			delete(s.peerDataPlaneObs, id)
+		}
+	}
+	for id, obs := range s.relayClientObs {
+		if now.Sub(obs.LastSeen) > 10*time.Minute {
+			delete(s.relayClientObs, id)
+		}
+	}
+	for id, obs := range s.relayProbeObs {
+		if now.Sub(obs.ProbedAt) > 10*time.Minute {
+			delete(s.relayProbeObs, id)
+		}
+	}
+	s.mu.Unlock()
 }
 
 // enrichNodesOnline promotes nodes that temporarily lost control-plane WS connectivity to
@@ -148,7 +192,7 @@ func (s *Server) injectPeerReachableRelays(bundle *protocol.NodeConfigBundle) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for i := range bundle.Peers {
-		if obs, ok := s.nodeTopoObs[bundle.Peers[i].NodeID]; ok && now.Sub(obs.UpdatedAt) < 90*time.Second && len(obs.ReachableRelays) > 0 {
+		if obs, ok := s.nodeTopoObs[bundle.Peers[i].NodeID]; ok && now.Sub(obs.UpdatedAt) < topoObsTTL && len(obs.ReachableRelays) > 0 {
 			bundle.Peers[i].ReachableRelays = append([]string(nil), obs.ReachableRelays...)
 		}
 	}

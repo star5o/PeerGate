@@ -251,17 +251,21 @@ func (s *Stack) BatchSize() int          { return 1 }
 func (s *Stack) Events() <-chan tun.Event { return s.events }
 
 func (s *Stack) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	view, ok := <-s.incomingPacket
-	if !ok {
+	select {
+	case <-s.ctx.Done():
 		return 0, os.ErrClosed
+	case view := <-s.incomingPacket:
+		if view == nil {
+			return 0, os.ErrClosed
+		}
+		defer view.Release()
+		n, err := view.Read(bufs[0][offset:])
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		sizes[0] = n
+		return 1, nil
 	}
-	defer view.Release()
-	n, err := view.Read(bufs[0][offset:])
-	if err != nil && !errors.Is(err, io.EOF) {
-		return 0, err
-	}
-	sizes[0] = n
-	return 1, nil
 }
 
 func (s *Stack) Write(bufs [][]byte, offset int) (int, error) {
@@ -276,8 +280,10 @@ func (s *Stack) Write(bufs [][]byte, offset int) (int, error) {
 		switch packet[0] >> 4 {
 		case 4:
 			s.ep.InjectInbound(header.IPv4ProtocolNumber, pkb)
+			pkb.DecRef()
 		case 6:
 			s.ep.InjectInbound(header.IPv6ProtocolNumber, pkb)
+			pkb.DecRef()
 		default:
 			pkb.DecRef()
 			return 0, syscall.EAFNOSUPPORT
@@ -296,18 +302,11 @@ func (s *Stack) WriteNotify() {
 		view := pkt.ToView()
 		pkt.DecRef()
 
-		s.mu.RLock()
-		closed := s.closed
-		s.mu.RUnlock()
-		if closed {
-			view.Release()
-			return
-		}
 		select {
-		case s.incomingPacket <- view:
 		case <-s.ctx.Done():
 			view.Release()
 			return
+		case s.incomingPacket <- view:
 		}
 	}
 }
@@ -330,7 +329,17 @@ func (s *Stack) Close() error {
 		s.stack.Close()
 		s.ep.Close()
 		close(s.events)
-		close(s.incomingPacket)
+		// Drain any buffered views without closing incomingPacket (avoids send-on-closed race with WriteNotify).
+		for {
+			select {
+			case v := <-s.incomingPacket:
+				if v != nil {
+					v.Release()
+				}
+			default:
+				return
+			}
+		}
 	})
 	return nil
 }
@@ -501,9 +510,18 @@ func proxyBidirectional(a, b net.Conn) {
 	wg.Add(2)
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		_, err := io.Copy(dst, src)
+		if err != nil {
+			_ = dst.Close()
+			_ = src.Close()
+			return
+		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
+			if cerr := cw.CloseWrite(); cerr != nil {
+				_ = dst.SetDeadline(time.Now().Add(5 * time.Second))
+			}
+		} else {
+			_ = dst.SetDeadline(time.Now().Add(5 * time.Second))
 		}
 	}
 	go copyHalf(a, b)

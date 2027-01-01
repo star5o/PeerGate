@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/star5o/peergate/pkg/protocol"
@@ -113,6 +114,9 @@ func (u *UpstreamProxy) Set(spec, filePath string) error {
 	u.mu.Lock()
 	u.mode = mode
 	u.staticURL = staticURL
+	if filePath != u.filePath {
+		u.lastFileCfg = nil
+	}
 	u.filePath = filePath
 	if filePath == "" {
 		u.lastFileCfg = nil
@@ -310,16 +314,29 @@ func dialHTTPConnect(
 		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	}
 
-	// Ensure context cancellation aborts a stuck proxy CONNECT read promptly.
+	// Ensure context cancellation aborts a stuck proxy CONNECT read promptly,
+	// and stop+join the watcher goroutine before returning the live connection.
 	done := make(chan struct{})
+	watchDone := make(chan struct{})
+	var closeOnCancel atomic.Bool
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-ctx.Done():
+			closeOnCancel.Store(true)
 			_ = conn.Close()
 		case <-done:
 		}
 	}()
-	defer close(done)
+	stopWatch := func() {
+		select {
+		case <-done:
+		default:
+			close(done)
+		}
+		<-watchDone
+	}
+	defer stopWatch()
 
 	hdr := make(http.Header)
 	hdr.Set("User-Agent", "PeerGate/"+protocol.Version)
@@ -353,6 +370,12 @@ func dialHTTPConnect(
 			Status:     resp.Status,
 			Message:    fmt.Sprintf("upstream proxy CONNECT %s failed: HTTP %s", targetAddr, resp.Status),
 		}
+	}
+
+	stopWatch()
+	if closeOnCancel.Load() || ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ctx.Err()
 	}
 
 	// Clear CONNECT handshake deadline; caller (e.g. gorilla/websocket) sets its own deadlines.

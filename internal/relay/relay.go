@@ -42,10 +42,48 @@ type Stats struct {
 }
 
 type wsClient struct {
-	pubKey [32]byte
-	conn   *websocket.Conn
-	sendCh chan []byte
-	closed atomic.Bool
+	pubKey   [32]byte
+	conn     *websocket.Conn
+	sendCh   chan []byte
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	closed   atomic.Bool
+}
+
+func newWSClient(pub [32]byte, conn *websocket.Conn) *wsClient {
+	return &wsClient{
+		pubKey: pub,
+		conn:   conn,
+		sendCh: make(chan []byte, 2048),
+		stopCh: make(chan struct{}),
+	}
+}
+
+func (c *wsClient) trySend(pkt []byte) bool {
+	if c == nil || c.closed.Load() {
+		return false
+	}
+	select {
+	case <-c.stopCh:
+		return false
+	default:
+	}
+	select {
+	case <-c.stopCh:
+		return false
+	case c.sendCh <- pkt:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *wsClient) close() {
+	c.stopOnce.Do(func() {
+		c.closed.Store(true)
+		close(c.stopCh)
+		_ = c.conn.Close()
+	})
 }
 
 type peerBinding struct {
@@ -66,6 +104,9 @@ type Hub struct {
 	secret string
 
 	mu         sync.RWMutex
+	closed     bool
+	closeCh    chan struct{}
+	closeOnce  sync.Once
 	peers      map[[32]byte]*peerBinding
 	udpToPeer  map[netip.AddrPort]*peerBinding
 	udpConn    *net.UDPConn
@@ -82,6 +123,7 @@ type Hub struct {
 func NewHub(secret string) *Hub {
 	return &Hub{
 		secret:    secret,
+		closeCh:   make(chan struct{}),
 		peers:     make(map[[32]byte]*peerBinding),
 		udpToPeer: make(map[netip.AddrPort]*peerBinding),
 		upgrader: websocket.Upgrader{
@@ -130,6 +172,59 @@ func (h *Hub) Stats() Stats {
 	}
 }
 
+// Close closes the hub, terminates all active hijacked WebSocket sessions, and closes any UDP socket.
+func (h *Hub) Close() {
+	h.closeOnce.Do(func() {
+		close(h.closeCh)
+	})
+	h.mu.Lock()
+	h.closed = true
+	uconn := h.udpConn
+	h.udpConn = nil
+	wsClients := make([]*wsClient, 0, len(h.peers))
+	for _, b := range h.peers {
+		if b.wsClient != nil {
+			wsClients = append(wsClients, b.wsClient)
+			b.wsClient = nil
+		}
+	}
+	clear(h.peers)
+	clear(h.udpToPeer)
+	h.mu.Unlock()
+
+	if uconn != nil {
+		_ = uconn.Close()
+	}
+	for _, c := range wsClients {
+		c.close()
+	}
+}
+
+// PruneStalePeers removes disconnected peers that have no live WSS session and have been idle on UDP.
+func (h *Hub) PruneStalePeers(maxIdle time.Duration) int {
+	if maxIdle <= 0 {
+		maxIdle = 5 * time.Minute
+	}
+	cutoff := time.Now().Add(-maxIdle).UnixNano()
+	removed := 0
+	h.mu.Lock()
+	for pub, b := range h.peers {
+		hasWS := b.wsClient != nil && !b.wsClient.closed.Load()
+		if hasWS {
+			continue
+		}
+		if b.udpSeenUnix.Load() < cutoff && b.wsSeenUnix.Load() < cutoff {
+			if b.udpAddrPort.IsValid() && h.udpToPeer[b.udpAddrPort] == b {
+				delete(h.udpToPeer, b.udpAddrPort)
+			}
+			delete(h.peers, pub)
+			removed++
+		}
+	}
+	h.mu.Unlock()
+	return removed
+}
+
 // ServeUDP binds and serves the UDP relay loop until ctx is canceled.
 func (h *Hub) ServeUDP(ctx context.Context, listenAddr string) (string, error) {
 	network := "udp4"
@@ -151,15 +246,32 @@ func (h *Hub) ServeUDP(ctx context.Context, listenAddr string) (string, error) {
 	enableUDPPktInfo(conn)
 
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		_ = conn.Close()
+		return "", net.ErrClosed
+	}
 	h.udpConn = conn
 	h.mu.Unlock()
 
 	go func() {
-		<-ctx.Done()
-		_ = conn.Close()
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+				return
+			case <-h.closeCh:
+				_ = conn.Close()
+				return
+			case <-ticker.C:
+				h.PruneStalePeers(5 * time.Minute)
+			}
+		}
 	}()
 
-	go h.udpLoop(conn)
+	go h.udpLoop(ctx, conn)
 	return conn.LocalAddr().String(), nil
 }
 
@@ -172,13 +284,28 @@ func writeUDP(conn *net.UDPConn, payload []byte, dst netip.AddrPort, oob []byte)
 	return err
 }
 
-func (h *Hub) udpLoop(conn *net.UDPConn) {
+func (h *Hub) udpLoop(ctx context.Context, conn *net.UDPConn) {
 	buf := make([]byte, 65535)
 	oob := make([]byte, 128)
 	for {
 		n, oobn, _, addrPort, err := conn.ReadMsgUDPAddrPort(buf, oob)
 		if err != nil {
-			return
+			select {
+			case <-h.closeCh:
+				return
+			default:
+			}
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-h.closeCh:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			continue
 		}
 		if n < protocol.FrameHeaderSize || !protocol.IsPeerGateFrame(buf[:n]) {
 			h.droppedPackets.Add(1)
@@ -236,14 +363,27 @@ func (h *Hub) handleUDPAuth(conn *net.UDPConn, addrPort netip.AddrPort, localDst
 	nowNano := time.Now().UnixNano()
 
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
 	b, ok := h.peers[pub]
 	if !ok {
 		b = &peerBinding{pubKey: pub}
 		h.peers[pub] = b
 	}
 	if b.udpAddrPort.IsValid() && b.udpAddrPort != addrPort {
-		delete(h.udpToPeer, b.udpAddrPort)
+		if h.udpToPeer[b.udpAddrPort] == b {
+			delete(h.udpToPeer, b.udpAddrPort)
+		}
 		b.udpConfirmed.Store(false)
+	}
+	if prev, occupied := h.udpToPeer[addrPort]; occupied && prev != b {
+		if prev.udpAddrPort == addrPort {
+			prev.udpAddrPort = netip.AddrPort{}
+			prev.udpOOB = nil
+			prev.udpConfirmed.Store(false)
+		}
 	}
 	b.nodeID = ticket.NodeID
 	b.udpAddrPort = addrPort
@@ -267,7 +407,10 @@ func (h *Hub) touchUDP(addrPort netip.AddrPort, localDst netip.Addr) ([]byte, bo
 	if authed {
 		b.udpSeenUnix.Store(nowNano)
 		b.udpConfirmed.Store(true)
-		b.preferWS.Store(false)
+		// Do NOT reset preferWS on keepalive alone: if UDP degraded to one-way after
+		// previously working, the client's keepalive packets would otherwise steal return
+		// traffic away from working WSS back into the blackholed UDP return path.
+		// Only real TypeRelayData over UDP switches preferWS back to false.
 		replyOOB = b.udpOOB
 	}
 	h.mu.RUnlock()
@@ -341,11 +484,10 @@ func (h *Hub) handleUDPData(conn *net.UDPConn, addrPort netip.AddrPort, localDst
 	}
 	if dstWS != nil {
 		out := protocol.BuildRelayDataFrame(srcPub, frame[protocol.RelayDataHeader:])
-		select {
-		case dstWS.sendCh <- out:
+		if dstWS.trySend(out) {
 			h.relayedPackets.Add(1)
 			h.relayedBytes.Add(payloadLen)
-		default:
+		} else {
 			h.droppedPackets.Add(1)
 		}
 		return
@@ -355,6 +497,14 @@ func (h *Hub) handleUDPData(conn *net.UDPConn, addrPort netip.AddrPort, localDst
 
 // ServeWS handles a WebSocket relay connection (/ws/relay).
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
+	h.mu.RLock()
+	closed := h.closed
+	h.mu.RUnlock()
+	if closed {
+		http.Error(w, "relay shutting down", http.StatusServiceUnavailable)
+		return
+	}
+
 	hdr := http.Header{}
 	hdr.Set("X-PeerGate-Version", protocol.Version)
 	conn, err := h.upgrader.Upgrade(w, r, hdr)
@@ -380,15 +530,14 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	_ = conn.SetReadDeadline(time.Time{})
 
-	client := &wsClient{
-		pubKey: pub,
-		conn:   conn,
-		sendCh: make(chan []byte, 2048),
-	}
+	client := newWSClient(pub, conn)
 
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
 	b, ok := h.peers[pub]
 	if !ok {
 		b = &peerBinding{pubKey: pub}
@@ -405,24 +554,41 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		oldWS.close()
 	}
 
-	// Send AuthOK frame.
+	// Send AuthOK frame with write deadline.
 	ack := []byte{protocol.FrameMagic0, protocol.FrameMagic1, protocol.TypeRelayAuthOK, 0, 'o', 'k'}
-	_ = conn.WriteMessage(websocket.BinaryMessage, ack)
+	_ = conn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	if err := conn.WriteMessage(websocket.BinaryMessage, ack); err != nil {
+		client.close()
+		h.mu.Lock()
+		if cur, exists := h.peers[pub]; exists && cur.wsClient == client {
+			cur.wsClient = nil
+		}
+		h.mu.Unlock()
+		return
+	}
 
-	// Writer goroutine.
+	// Writer goroutine: exits cleanly on stopCh or write error (closing conn to unblock reader).
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for pkt := range client.sendCh {
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.BinaryMessage, pkt); err != nil {
+		for {
+			select {
+			case <-client.stopCh:
 				return
+			case pkt := <-client.sendCh:
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if err := conn.WriteMessage(websocket.BinaryMessage, pkt); err != nil {
+					client.close()
+					return
+				}
 			}
 		}
 	}()
 
-	// Reader loop.
+	// Reader loop with 45s read deadline (clients send keepalives every 10s) to reap half-open sockets.
+	const wsReadTimeout = 45 * time.Second
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
 		mt, frame, err := conn.ReadMessage()
 		if err != nil {
 			break
@@ -432,11 +598,9 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch frame[2] {
 		case protocol.TypeRelayKeepalive:
+			selfBinding.wsSeenUnix.Store(time.Now().UnixNano())
 			cp := append([]byte(nil), frame...)
-			select {
-			case client.sendCh <- cp:
-			default:
-			}
+			_ = client.trySend(cp)
 		case protocol.TypeRelayData:
 			if len(frame) <= protocol.RelayDataHeader {
 				h.droppedPackets.Add(1)
@@ -460,13 +624,6 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		cur.wsClient = nil
 	}
 	h.mu.Unlock()
-}
-
-func (c *wsClient) close() {
-	if c.closed.CompareAndSwap(false, true) {
-		close(c.sendCh)
-		_ = c.conn.Close()
-	}
 }
 
 func (h *Hub) forwardFrame(srcPub, dstPub [32]byte, frame []byte) {
@@ -506,9 +663,7 @@ func (h *Hub) forwardFrame(srcPub, dstPub [32]byte, frame []byte) {
 			return
 		}
 	} else {
-		select {
-		case dstWS.sendCh <- frame:
-		default:
+		if !dstWS.trySend(frame) {
 			h.droppedPackets.Add(1)
 			return
 		}
